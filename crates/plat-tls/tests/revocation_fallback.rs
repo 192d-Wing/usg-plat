@@ -10,7 +10,7 @@ pub mod support;
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use plat_common::config::{OcspCertIdHash, RevocationMode};
 use plat_tls::revocation::{
@@ -462,4 +462,105 @@ fn refresher_keeps_ocsp_warm() {
     assert_eq!(fx.ocsp_srv.count(), 4, "both watched responses refreshed");
     let v = rig.check_at(Role::MgmtClient, &fx.leaf.der, &fx.chain(), &a, None, revoc::at(3450));
     assert_eq!(sources(&v), [Source::OcspCache, Source::OcspCache]);
+}
+
+/// Per-fetch timeout of the shutdown tests.
+const STOP_TIMEOUT_MS: u64 = 500;
+/// Due sources; an unfixed pass takes at least `STOP_SOURCES` timeouts (3 s).
+const STOP_SOURCES: usize = 6;
+/// About one timeout, with a generous margin for a loaded machine.
+const STOP_BOUND: Duration = Duration::from_millis(3 * STOP_TIMEOUT_MS);
+
+/// Black-hole switch: while `hang` is set, a request sets `stop` (so the
+/// stop always lands inside the first fetch) and is never answered.
+#[derive(Clone, Default)]
+struct BlackHole {
+    hang: Arc<AtomicBool>,
+    stop: Arc<AtomicBool>,
+    stopped_at: Arc<Mutex<Option<Instant>>>,
+}
+
+impl BlackHole {
+    fn serve(&self, h: impl Fn(&support::http_server::Request) -> Reply + Send + Sync + 'static) -> HttpServer {
+        let b = self.clone();
+        HttpServer::start(move |r| {
+            if !b.hang.load(Ordering::Acquire) {
+                return h(r);
+            }
+            b.stopped_at.lock().unwrap().get_or_insert_with(Instant::now);
+            b.stop.store(true, Ordering::Release);
+            Reply::Delay(Duration::from_secs(60), Box::new(Reply::Close))
+        })
+    }
+
+    /// Runs the real refresher until the black hole stops it; returns the
+    /// time from `stop` to the join.
+    fn run_refresher(&self, rig: &Rig) -> Duration {
+        self.hang.store(true, Ordering::Release);
+        plat_tls::spawn_refresher(rig.c.clone(), self.stop.clone()).unwrap().join().unwrap();
+        self.hang.store(false, Ordering::Release);
+        self.stopped_at.lock().unwrap().expect("a source was contacted").elapsed()
+    }
+}
+
+/// NIST-001: `stop` during a CRL pass ends it after the fetch in flight;
+/// the sources not reached stay due, without a record.
+#[test]
+fn refresher_stop_ends_crl_pass() {
+    let root = Ca::root("Stop CRL Root");
+    let hole = BlackHole::default();
+    let srv = hole.serve(crl_handler(Arc::new(Mutex::new(revoc::crl(&root, &CrlOpts::default())))));
+    let mut s = revoc::settings(RevocationMode::HardFail);
+    s.ocsp.enabled = false;
+    s.crl.timeout_ms = STOP_TIMEOUT_MS;
+    s.crl.urls = (0..STOP_SOURCES).map(|i| srv.url(&format!("/{i}.crl"))).collect();
+    let rig = Rig::new(s);
+
+    let took = hole.run_refresher(&rig);
+    assert_eq!(srv.count(), 1, "no further source contacted after stop");
+    assert!(took < STOP_BOUND, "join took {took:?}");
+    let tr: Vec<_> = rig.refresh.lock().unwrap().iter().map(|r| r.transition).collect();
+    assert_eq!(tr, [RefreshTransition::Failing], "only the source that was tried");
+
+    // The one tried is in back-off, the others are still due.
+    rig.c.refresh_once(UnixTime::now(), Duration::from_millis(500));
+    assert_eq!(srv.count(), STOP_SOURCES, "skipped sources fetched on the next pass");
+}
+
+/// NIST-001: the same for OCSP, and the CRL stage is not started.
+#[test]
+fn refresher_stop_ends_ocsp_pass_and_skips_crl() {
+    let root = Ca::root("Stop OCSP Root");
+    let hole = BlackHole::default();
+    let cfg = Arc::new(Mutex::new(OcspCfg { this_off: -3500, ..OcspCfg::default() }));
+    let srv = hole.serve(revoc::ocsp_handler(cfg.clone()));
+    let crl_srv = hole.serve(crl_handler(Arc::new(Mutex::new(revoc::crl(&root, &CrlOpts::default())))));
+    let mut s = revoc::settings(RevocationMode::HardFail);
+    s.ocsp.timeout_ms = STOP_TIMEOUT_MS;
+    s.crl.timeout_ms = STOP_TIMEOUT_MS;
+    s.crl.urls = vec![crl_srv.url("/root.crl")];
+    let rig = Rig::new(s);
+    let a = revoc::anchors(&[&root]);
+    cfg.lock().unwrap().sign_for(&root, Signer::ca(&root));
+    // Checked 3400 s ago with max_age 3600: every response is due by now.
+    for i in 0..STOP_SOURCES {
+        let leaf = root.leaf(&LeafOpts { ocsp: vec![srv.url("/")], ..LeafOpts::client(&format!("stop-{i}")) }).der;
+        cfg.lock().unwrap().status.insert(serial_of(&leaf), St::Good);
+        let v = rig.check_at(Role::MgmtClient, &leaf, &[], &a, None, revoc::at(-3400));
+        assert_eq!((v.outcome, v.records[0].source), (ChainOutcome::Accepted, Source::OcspFetch), "{:?}", v.records);
+    }
+    assert_eq!((srv.count(), crl_srv.count()), (STOP_SOURCES, 0));
+
+    let took = hole.run_refresher(&rig);
+    assert_eq!(srv.count(), STOP_SOURCES + 1, "no further certificate queried after stop");
+    assert_eq!(crl_srv.count(), 0, "CRL stage not started after stop");
+    assert!(took < STOP_BOUND, "join took {took:?}");
+    let tr: Vec<_> = rig.refresh.lock().unwrap().iter().map(|r| (r.kind, r.transition)).collect();
+    assert_eq!(tr, [(RefreshKind::Ocsp, RefreshTransition::Failing)], "only the certificate that was tried");
+
+    // The one tried is in back-off, the others and the CRL are still due.
+    cfg.lock().unwrap().this_off = -60;
+    rig.c.refresh_once(UnixTime::now(), Duration::from_millis(500));
+    assert_eq!(srv.count(), 2 * STOP_SOURCES, "skipped certificates queried on the next pass");
+    assert_eq!(crl_srv.count(), 1);
 }

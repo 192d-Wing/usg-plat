@@ -25,6 +25,7 @@ pub mod request;
 pub mod response;
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use der::Decode;
@@ -364,8 +365,9 @@ impl OcspSource for OcspClient {
     }
 
     /// Re-fetches watched responses that are due; drops items not seen
-    /// for 24 h. Serial; each fetch bounded by `ocsp.timeout_ms`.
-    fn refresh(&self, now: UnixTime) -> Option<Duration> {
+    /// for 24 h. Serial; each fetch bounded by `ocsp.timeout_ms`. Ends early
+    /// once `stop` is set.
+    fn refresh(&self, now: UnixTime, stop: &AtomicBool) -> Option<Duration> {
         let now = now.as_secs();
         let due: Vec<(Key, Watch)> = {
             let mut w = self.watch.lock();
@@ -373,6 +375,13 @@ impl OcspSource for OcspClient {
             w.iter().filter(|(_, v)| v.due <= now).map(|(k, v)| (k.clone(), v.clone())).collect()
         };
         for (k, item) in due {
+            // Checked before every fetch; items not reached stay due.
+            // COMPLIANCE MAPPING:
+            // - NIST 800-53: SC-5 - a stop request ends the pass after the
+            //   fetch in flight
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let deadline = Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
             let Flight::Leader(_g) = self.flight.begin(&k, deadline) else { continue };
             let r = self.fetch(&item.cert, &item.issuer, &item.url, deadline, now);

@@ -50,7 +50,7 @@ pub mod sig;
 use std::fmt;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use parking_lot::{Condvar, Mutex};
@@ -321,9 +321,13 @@ pub trait OcspSource: Send + Sync + fmt::Debug {
     }
 
     /// Background refresh of watched items; called by the refresher at
-    /// least every 500 ms. Must only do work that is due. Returns how long
+    /// most 500 ms after the previous pass ends. Must only do work that is
+    /// due. Returns how long
     /// until it next has work, if it knows.
-    fn refresh(&self, _now: UnixTime) -> Option<Duration> {
+    ///
+    /// Must test `stop` before each due item and return once it is set.
+    /// Items not reached stay due: no back-off, no state change, no record.
+    fn refresh(&self, _now: UnixTime, _stop: &AtomicBool) -> Option<Duration> {
         None
     }
 }
@@ -361,7 +365,7 @@ pub trait CrlSource: Send + Sync + fmt::Debug {
     }
 
     /// See [`OcspSource::refresh`].
-    fn refresh(&self, _now: UnixTime) -> Option<Duration> {
+    fn refresh(&self, _now: UnixTime, _stop: &AtomicBool) -> Option<Duration> {
         None
     }
 }
@@ -751,16 +755,26 @@ impl RevocationChecker {
     }
 
     /// Lets the sources do due background work as of `now`; returns the
-    /// wait until the next call (≤ `max`). Called by the refresher thread;
-    /// public so tests can drive it with a fake clock.
+    /// wait until the next call (≤ `max`). Never stops early; public so
+    /// tests can drive it with a fake clock.
     pub fn refresh_once(&self, now: UnixTime, max: Duration) -> Duration {
+        self.refresh_until(now, max, &AtomicBool::new(false))
+    }
+
+    /// [`refresh_once`](Self::refresh_once) for the refresher thread: once
+    /// `stop` is set no further source is contacted. A fetch already in
+    /// flight is not cancelled; it ends at its own `timeout_ms`.
+    // COMPLIANCE MAPPING:
+    // - NIST 800-53: SC-5 - shutdown waits for at most one fetch, not for
+    //   every due source
+    pub(crate) fn refresh_until(&self, now: UnixTime, max: Duration, stop: &AtomicBool) -> Duration {
         let mut wait = max;
         if self.settings.mode != RevocationMode::Off {
             if self.settings.ocsp.enabled {
-                wait = wait.min(self.ocsp.refresh(now).unwrap_or(max));
+                wait = wait.min(self.ocsp.refresh(now, stop).unwrap_or(max));
             }
-            if self.settings.crl.enabled {
-                wait = wait.min(self.crl.refresh(now).unwrap_or(max));
+            if self.settings.crl.enabled && !stop.load(Ordering::Acquire) {
+                wait = wait.min(self.crl.refresh(now, stop).unwrap_or(max));
             }
         }
         wait

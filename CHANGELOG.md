@@ -4,6 +4,15 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ## [Unreleased]
 
+### Fixed
+- Shutdown (SC-5, AU-12): the revocation refresher checked for a stop only
+  between passes, so with unreachable OCSP/CRL servers `platd` could wait
+  for every due source in turn, with forwarding already down and
+  `service_stop` not yet written. It now checks before each due source.
+  A fetch in flight is not cancelled: shutdown can still wait up to its
+  `timeout_ms` (`ocsp` or `crl`), or as long for a handshake thread
+  fetching the same source.
+
 ## [0.5.1] - 2026-12-26
 
 First published release of the 0.5 series; it contains everything listed
