@@ -40,7 +40,7 @@ pub mod parse;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use der::Decode;
@@ -667,8 +667,8 @@ impl CrlSource for CrlClient {
 
     /// Refreshes due sources serially: configured URLs/files from start,
     /// learned CDPs for 24 h after last use. Emits a record only on a
-    /// state change.
-    fn refresh(&self, now: UnixTime) -> Option<Duration> {
+    /// state change. Ends early once `stop` is set.
+    fn refresh(&self, now: UnixTime, stop: &AtomicBool) -> Option<Duration> {
         let now = now.as_secs();
         let due: Vec<Watch> = {
             let mut w = self.watch.lock();
@@ -676,6 +676,13 @@ impl CrlSource for CrlClient {
             w.values().filter(|v| v.due <= now).cloned().collect()
         };
         for it in due {
+            // Checked before every fetch; items not reached stay due.
+            // COMPLIANCE MAPPING:
+            // - NIST 800-53: SC-5 - a stop request ends the pass after the
+            //   fetch in flight
+            if stop.load(Ordering::Acquire) {
+                break;
+            }
             let s = &it.src;
             let deadline = Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
             let Flight::Leader(_g) = self.flight.begin(&s.key, deadline) else { continue };

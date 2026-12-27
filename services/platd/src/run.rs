@@ -511,15 +511,19 @@ pub fn run(cfg: Config) -> ExitCode {
         c.shutdown();
     }
 
+    // Wake an idle revocation refresher before joining it. If it is in a
+    // fetch, the join waits for that one fetch (its `timeout_ms`).
+    // COMPLIANCE MAPPING:
+    // - NIST 800-53: SC-5, AU-12 - bounded join, so `service_stop` is written
+    #[cfg(feature = "tls")]
+    if let Some(c) = &tls.checker {
+        c.notify();
+    }
     for t in threads.into_iter().flatten() {
         let _ = t.join();
     }
     if let Some(Ok(m)) = metrics {
         let _ = m.join();
-    }
-    #[cfg(feature = "tls")]
-    if let Some(c) = &tls.checker {
-        c.notify();
     }
     // Drop every AuditSink clone so the logger drains and exits.
     // With HA, owned slices were released (or handed over) above.

@@ -400,7 +400,9 @@ Start-up order: FIPS gate, audit queue, TLS material and revocation checker
 (any failure exits before the logger starts), logger with TLS destinations,
 `service_start`, data plane, refresher, management listener. Shutdown joins
 the management threads before the logger stops so every connection record
-is queued. Without `[management.tls]` the old single-thread loopback metrics
+is queued. It also joins the refresher, which checks `stop` before each due
+source; a fetch in flight is not cancelled, so that join can take up to its
+`timeout_ms`. Without `[management.tls]` the old single-thread loopback metrics
 listener is used.
 
 ## Cluster scale-out
