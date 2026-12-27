@@ -4,7 +4,32 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 
 ## [Unreleased]
 
+## [0.5.1] - 2026-12-26
+
+First published release of the 0.5 series; it contains everything listed
+under 0.5.0. Upgrading a cluster from 0.4.x needs the full stop described in
+the BREAKING entries there.
+
+### Security
+- `url` 2.5.8 → 2.5.9 (RUSTSEC-2026-0592, stack overflow in `Url::origin()`
+  on nested `blob:` URLs; SI-2, RA-5). `url` reaches `platd` and
+  `plat-xdp-loader` through hickory; no call to `Url::origin()` was found in
+  this workspace or in the hickory crates used. v0.4.2 ships the same
+  `url` 2.5.8.
+- `serde_json` 1.0.154 → 1.0.157 (RUSTSEC-2026-0649, -0650, -0659);
+  benchmarks only, not in the shipped binaries.
+- Yanked versions replaced: `serde`, `serde_core`, `serde_derive` 1.0.230,
+  `pin-project-lite` 0.2.19. `form_urlencoded` 1.2.3 follows `url`.
+
+### Fixed
+- The 0.5.0 leader-election entry said mixed-version clusters interoperate.
+  That holds for the election change alone, not for the release: peer
+  `PROTO_VERSION` 2 rules out mixed 0.4.x / 0.5.x clusters.
+
 ## [0.5.0] - 2026-11-17
+
+Tagged but never published: the release build stopped at the dependency audit
+(RUSTSEC-2026-0592), so no packages were signed. Use 0.5.1.
 
 ### Fixed
 - Cluster HA (CP-10, POAM-028): a replication drain could send a session
@@ -106,8 +131,9 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   grants the first lease right away instead of waiting a heartbeat period;
   a member the new leader has not heard from is not re-added to the view;
   election jitter is now H/2. No wire, config, persisted-state or log-schema
-  change (`LOG_SCHEMA_VERSION` stays 8). Mixed-version clusters
-  interoperate; the faster bound holds only once every voter is upgraded.
+  change (`LOG_SCHEMA_VERSION` stays 8). The election
+  change itself needs no version match, but `PROTO_VERSION` 2 (above) rules
+  out mixed-version clusters.
   POAM-007 (2) stays open (VM takeover trials not re-run).
 
 - Cluster HA (CP-10, SC-5, POAM-047): takeover slice adoption is now a
