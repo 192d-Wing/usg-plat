@@ -683,72 +683,78 @@ impl CrlSource for CrlClient {
             if stop.load(Ordering::Acquire) {
                 break;
             }
-            let s = &it.src;
-            let deadline = Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
-            let Flight::Leader(_g) = self.flight.begin(&s.key, deadline) else { continue };
-            let res: Result<Option<(u64, u64)>, CrlReason> =
-                self.obtain(s, deadline).and_then(|der| match &it.issuer {
-                    Some(iss) => {
-                        let e = parse::verify(&der, iss, now, self.skew)?;
-                        let e = self.store(s, e, &der, iss, now)?;
-                        Ok(Some((e.this_update, e.next_update)))
-                    }
-                    None => {
-                        let e = parse::inspect(&der, now, self.skew)?;
-                        let kind =
-                            if matches!(s.r, SrcRef::File(_)) { PendingKind::File } else { PendingKind::Prefetch };
-                        let tn = (e.this_update, e.next_update);
-                        self.state.lock().put_pending(s.key, Pending { der: Arc::new(der), kind, at: now }, now);
-                        Ok(Some(tn))
-                    }
-                });
-            // A cached copy past nextUpdate is dropped, whatever happened.
-            let stale = {
-                let mut st = self.state.lock();
-                match st.get(&s.key, now) {
-                    Some(e) if !e.fresh(now, self.skew) => st.remove(&s.key).is_some(),
-                    _ => false,
-                }
-            };
-            let mut transitions = Vec::with_capacity(2);
-            {
-                let mut w = self.watch.lock();
-                let Some(cur) = w.get_mut(&s.key) else { continue };
-                match &res {
-                    Ok(Some((this, next))) => {
-                        cur.backoff = 0;
-                        if it.issuer.is_none() {
-                            let margin = u64::from(self.cfg.refresh_margin_secs);
-                            cur.due = super::schedule(*this, *next, margin, now);
-                            if matches!(s.r, SrcRef::File(_)) {
-                                cur.due = cur.due.min(now + FILE_POLL);
-                            }
-                        }
-                        if cur.failing {
-                            cur.failing = false;
-                            transitions.push((RefreshTransition::Recovered, None));
-                        }
-                    }
-                    Ok(None) => {}
-                    Err(r) => {
-                        cur.backoff = super::next_backoff(cur.backoff);
-                        cur.due = now.saturating_add(cur.backoff);
-                        if !cur.failing {
-                            cur.failing = true;
-                            transitions.push((RefreshTransition::Failing, Some(*r)));
-                        }
-                    }
-                }
-                if stale && cur.had_data {
-                    cur.had_data = false;
-                    transitions.push((RefreshTransition::StaleDropped, Some(CrlReason::Stale)));
-                }
-            }
-            for (t, r) in transitions {
-                self.emit(s, t, r);
-            }
+            self.refresh_one(&it, now);
         }
         let w = self.watch.lock();
         w.values().map(|v| v.due).min().map(|d| Duration::from_secs(d.saturating_sub(now)))
+    }
+}
+
+impl CrlClient {
+    /// Fetches one due source and updates its cache entry, schedule and
+    /// state records. Waits at most `crl.timeout_ms` for the network.
+    fn refresh_one(&self, it: &Watch, now: u64) {
+        let s = &it.src;
+        let deadline = Instant::now() + Duration::from_millis(self.cfg.timeout_ms);
+        let Flight::Leader(_g) = self.flight.begin(&s.key, deadline) else { return };
+        let res: Result<Option<(u64, u64)>, CrlReason> = self.obtain(s, deadline).and_then(|der| match &it.issuer {
+            Some(iss) => {
+                let e = parse::verify(&der, iss, now, self.skew)?;
+                let e = self.store(s, e, &der, iss, now)?;
+                Ok(Some((e.this_update, e.next_update)))
+            }
+            None => {
+                let e = parse::inspect(&der, now, self.skew)?;
+                let kind = if matches!(s.r, SrcRef::File(_)) { PendingKind::File } else { PendingKind::Prefetch };
+                let tn = (e.this_update, e.next_update);
+                self.state.lock().put_pending(s.key, Pending { der: Arc::new(der), kind, at: now }, now);
+                Ok(Some(tn))
+            }
+        });
+        // A cached copy past nextUpdate is dropped, whatever happened.
+        let stale = {
+            let mut st = self.state.lock();
+            match st.get(&s.key, now) {
+                Some(e) if !e.fresh(now, self.skew) => st.remove(&s.key).is_some(),
+                _ => false,
+            }
+        };
+        let mut transitions = Vec::with_capacity(2);
+        {
+            let mut w = self.watch.lock();
+            let Some(cur) = w.get_mut(&s.key) else { return };
+            match &res {
+                Ok(Some((this, next))) => {
+                    cur.backoff = 0;
+                    if it.issuer.is_none() {
+                        let margin = u64::from(self.cfg.refresh_margin_secs);
+                        cur.due = super::schedule(*this, *next, margin, now);
+                        if matches!(s.r, SrcRef::File(_)) {
+                            cur.due = cur.due.min(now + FILE_POLL);
+                        }
+                    }
+                    if cur.failing {
+                        cur.failing = false;
+                        transitions.push((RefreshTransition::Recovered, None));
+                    }
+                }
+                Ok(None) => {}
+                Err(r) => {
+                    cur.backoff = super::next_backoff(cur.backoff);
+                    cur.due = now.saturating_add(cur.backoff);
+                    if !cur.failing {
+                        cur.failing = true;
+                        transitions.push((RefreshTransition::Failing, Some(*r)));
+                    }
+                }
+            }
+            if stale && cur.had_data {
+                cur.had_data = false;
+                transitions.push((RefreshTransition::StaleDropped, Some(CrlReason::Stale)));
+            }
+        }
+        for (t, r) in transitions {
+            self.emit(s, t, r);
+        }
     }
 }
