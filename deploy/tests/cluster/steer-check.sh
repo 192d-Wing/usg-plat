@@ -56,10 +56,11 @@ traffic_wait 120
 # the test flows were opened on it. A later block (count mode, or a packet
 # during the handover) does not carry them.
 predict() {
+    steer_file=$1
     awk '$1 == "mac" { mac[$2] = $3 }
         $1 == "edge" { edge[$2] = edge[$2] (($3 in mac) ? mac[$3] : "?") }
         $1 == "block" && $3 != "release" { split($5, p, ":"); s = p[4]; if (!(s in first)) first[s] = $4; if ($4 == first[s]) own[s] = $2 }
-        END { for (s = 1; s <= 8; s++) print s, (edge[s] == "" ? "-" : edge[s]), (own[s] == "" ? "-" : own[s]), (own[s] != "" && own[s] == edge[s] ? "ok" : "lost") }' "$1"
+        END { for (s = 1; s <= 8; s++) print s, (edge[s] == "" ? "-" : edge[s]), (own[s] == "" ? "-" : own[s]), (own[s] != "" && own[s] == edge[s] ? "ok" : "lost") }' "$steer_file"
 }
 predict "$OUT/steer.txt" >"$OUT/predicted.txt"
 # New connections, two per subscriber, while the old mappings still exist.
@@ -67,7 +68,10 @@ probe() {
     vm "$E" "ip netns exec cli python3 /opt/plat-test/flows.py client --target $SERVER6 --duration 3 --flows 16 --udp-pps 0 --cps 0 --sources 8 --out /tmp/new.json; cat /tmp/new.json"
 }
 # Subscribers whose two probe connections did not both establish.
-refused() { jq -r '. as $r | [range(1; 9) | tostring | select(($r.tcp_by_subscriber[.][1] // 0) < 2)] | join(" ")' "$1"; }
+refused() {
+    probe_file=$1
+    jq -r '. as $r | [range(1; 9) | tostring | select(($r.tcp_by_subscriber[.][1] // 0) < 2)] | join(" ")' "$probe_file"
+}
 probe >"$OUT/new.json"
 capture_stop
 bad=0
