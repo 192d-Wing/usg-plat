@@ -27,8 +27,19 @@ C_IP=192.168.205.13
 FAILBACK_SECS=10
 N=${1:-30}
 
-vm_ip() { vm "$1" "ip -4 -o addr show | awk '\$4 ~ /^192\\.168\\.104\\./ { split(\$4, a, \"/\"); print a[1]; exit }'"; }
-name_of() { case $1 in 0) echo "$A" ;; 1) echo "$B" ;; 2) echo "$C" ;; esac; }
+vm_ip() {
+    ip_vm=$1
+    vm "$ip_vm" "ip -4 -o addr show | awk '\$4 ~ /^192\\.168\\.104\\./ { split(\$4, a, \"/\"); print a[1]; exit }'"
+}
+name_of() {
+    member=$1
+    case $member in
+        0) echo "$A" ;;
+        1) echo "$B" ;;
+        2) echo "$C" ;;
+        *) echo "$CASE: unknown member id '$member'" >&2; return 1 ;;
+    esac
+}
 
 setup_three() {
     vm_up "$C" || limactl start "$C" >/dev/null
