@@ -14,7 +14,7 @@ a_slices=$(active_slices "$A")
 info "A owns $a_slices slices"
 mark=$(audit_mark "$B")
 capture_start
-PUSH_FLOWS=50 IDLE_FLOWS=20 traffic_start 60
+PUSH_FLOWS=50 IDLE_FLOWS=20 UDP_PUSH_FLOWS=${UDP_PUSH_FLOWS:-0} DNS_QPS=${DNS_QPS:-0} traffic_start 60
 sleep 15
 platd_kill9 "$A"
 if ms=$(wait_until 15000 slices_eq "$B" 16) && [ "$ms" -le "$TAKEOVER_BUDGET_MS" ]; then

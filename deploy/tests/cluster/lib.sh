@@ -33,7 +33,7 @@ SERVER6=64:ff9b:1::cb00:710a
 # Must match the generated configs (setup.sh).
 LEASE_MS=3000
 DRIFT_PCT=10
-FAILBACK_SECS=60
+FAILBACK_SECS=${PLAT_FAILBACK_SECS:-60}
 # Takeover budget: lease + margin + BFD (plan F1, target <= 5 s).
 TAKEOVER_BUDGET_MS=5000
 # Used by the sourcing scripts (setup.sh, f*.sh).
@@ -49,7 +49,24 @@ fail() {
     FAILS=$((FAILS + 1))
 }
 info() { echo "# $CASE: $*" | tee -a "$OUT/result"; }
+# The virtual timer of a Lima VM (vz) can jump forward by 2^56 ticks (about
+# 95 years at 24 MHz), wall clock and CLOCK_MONOTONIC alike: leases, flow
+# timers and certificates in that VM are then meaningless. Prints the VMs
+# whose clock is more than 5 s off the host.
+bad_clocks() {
+    for v in "$A" "$B" "$E" ${C:+"$C"}; do
+        vm_up "$v" || continue
+        g=$(limactl shell --workdir / "$v" date +%s 2>/dev/null) || continue
+        d=$((g - $(date +%s)))
+        [ "${d#-}" -le 5 ] || printf '%s(%ss) ' "$v" "$d"
+    done
+}
 finish() {
+    bad=$(bad_clocks)
+    if [ -n "$bad" ]; then
+        echo "INVALID - $CASE: VM clock jumped: $bad- restart the VM and repeat" | tee -a "$OUT/result" >&2
+        exit 3
+    fi
     if [ "$FAILS" -eq 0 ]; then
         echo "PASS $CASE (artifacts: $OUT)"
         exit 0
@@ -125,6 +142,7 @@ platd_running() { vm "$1" "systemctl is-active --quiet platd"; }
 # Healthy baseline: both nodes up, all 16 slices active exactly once.
 ensure_cluster() {
     for v in "$A" "$B" "$E"; do vm_up "$v" || limactl start "$v" >/dev/null; done
+    [ -z "$(bad_clocks)" ] || finish
     vm "$E" "systemctl start plat-witness" || true
     platd_running "$A" || platd_start "$A"
     platd_running "$B" || platd_start "$B"
@@ -155,6 +173,9 @@ audit_mark() { vm "$1" "$AUDIT_CAT | wc -l" | tr -d ' '; }
 # Copies both nodes' audit logs and the edge SIEM copy to $OUT and runs the
 # attribution checker (with the edge packet capture when present).
 attrib() {
+    # Counters of this case (hints sent, sessions restored / refused, adoption steps).
+    vm "$A" "curl -s --max-time 2 127.0.0.1:9464/metrics" >"$OUT/metrics-a.txt" 2>/dev/null || true
+    vm "$B" "curl -s --max-time 2 127.0.0.1:9464/metrics" >"$OUT/metrics-b.txt" 2>/dev/null || true
     vm "$A" "$AUDIT_CAT" >"$OUT/audit-a.jsonl" || true
     vm "$B" "$AUDIT_CAT" >"$OUT/audit-b.jsonl" || true
     vm "$E" "cat /var/log/plat-siem/siem.jsonl 2>/dev/null" >"$OUT/audit-siem.jsonl" || true
@@ -173,11 +194,18 @@ attrib() {
 # PUSH_FLOWS / IDLE_FLOWS (default 0) add server-speaks-first and
 # idle-then-push TCP flows (POAM-028 session hints); IDLE_SECS (default 20,
 # the server's fixed value) is the silence before an idle flow's first push.
+# UDP_PUSH_FLOWS / DNS_QPS (default 0) add server-speaks-first UDP flows and
+# one-shot UDP exchanges (session_hints = "tcp_udp"). The traffic server is
+# restarted first: it pushes to every UDP peer it ever heard, so peers of an
+# earlier case would add stray inbound traffic.
 traffic_start() {
     vm "$E" "systemctl stop plat-flows 2>/dev/null; systemctl reset-failed plat-flows 2>/dev/null; rm -f /run/plat-flows.json
+        systemctl restart plat-flows-server
+        i=0; until ip netns exec inet ss -Hltn 'sport = :5203' | grep -q .; do i=\$((i + 1)); [ \$i -lt 50 ] || break; sleep 0.1; done
         systemd-run --unit plat-flows --collect ip netns exec cli python3 /opt/plat-test/flows.py client \
             --target $SERVER6 --duration $1 --flows ${2:-200} --udp-pps ${3:-200} --cps ${4:-20} \
             --push-flows ${PUSH_FLOWS:-0} --idle-flows ${IDLE_FLOWS:-0} --idle-secs ${IDLE_SECS:-20} \
+            --udp-push-flows ${UDP_PUSH_FLOWS:-0} --dns-qps ${DNS_QPS:-0} \
             --sources 8 --out /run/plat-flows.json" >/dev/null
 }
 traffic_wait() {
@@ -206,12 +234,12 @@ check_flows() {
 }
 
 # check_pushed <min-survival-%>: server-speaks-first and idle-then-push flows
-# (only when started with PUSH_FLOWS / IDLE_FLOWS). They survive a takeover
+# (only when started with PUSH_FLOWS / IDLE_FLOWS / UDP_PUSH_FLOWS). They survive a takeover
 # only through restored session hints (ADF/APDF refuse the server's first
 # packet otherwise), so this is the session-hints acceptance check.
 check_pushed() {
     min_pct=$1
-    for k in push idle; do
+    for k in push idle udp_push; do
         total=$(flows_field ${k}_flows)
         [ "${total:-0}" -gt 0 ] || continue
         alive=$(flows_field ${k}_survived)
@@ -278,7 +306,7 @@ gen_config() {
     gmembers=$3
     gpbs=${4:-512}
     gn=$(echo "$gmembers" | wc -w | tr -d ' ')
-    awk -v id="$gid" -v name="plat-$((gid + 1))" -v n="$gn" -v pbs="$gpbs" -v syslog="$E_IP:514" '
+    awk -v id="$gid" -v name="plat-$((gid + 1))" -v n="$gn" -v pbs="$gpbs" -v ms="${PLAT_MAX_SESSIONS:-1048576}" -v syslog="$E_IP:514" '
         /^\[/ { sec = $0 }
         sec == "[node]" && /^id = / { print "id = " id; next }
         sec == "[node]" && /^name = / { print "name = \"" name "\""; next }
@@ -286,6 +314,8 @@ gen_config() {
             print "node_count = " n; print "partition = \"slices\""; print "slice_prefix_len = 28"; next
         }
         sec == "[nat64]" && /^port_block_size = / { print "port_block_size = " pbs; next }
+        # Fits the 4 GiB node: session hints add 112 B per max_sessions (POAM-021 start check).
+        sec == "[nat64]" && /^max_sessions = / { print "max_sessions = " ms; next }
         sec == "[[audit.syslog]]" && /^address = / { print "address = \"" syslog "\""; next }
         # The test server 203.0.113.10 is TEST-NET-3 (non-global, SC-7 default deny).
         sec == "[translation]" && /^allow_non_global_destinations = / { print "allow_non_global_destinations = true   # test bed: TEST-NET-3 server"; next }
@@ -307,6 +337,7 @@ drift_margin_pct = $DRIFT_PCT
 failback_delay_secs = $FAILBACK_SECS
 state_dir = "/var/lib/plat/cluster"
 hook_timeout_ms = 5000
+session_hints = "${PLAT_SESSION_HINTS:-tcp}"
 
 [cluster.ha.hooks]
 announce = "/usr/libexec/plat/frr-announce.sh"
