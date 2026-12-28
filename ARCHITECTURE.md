@@ -441,15 +441,19 @@ Legacy notes (both non-HA modes):
   nodes on the packet path.
 - The IPv6 side must keep a subscriber on one node: ECMP with L3-only
   hashing on the source address, or a load balancer that uses
-  `owner_of_subscriber`.
+  `owner_of_subscriber`. Linux's default "L3" policy
+  (`fib_multipath_hash_policy=0`) also hashes the IPv6 flow label and splits
+  a subscriber across nodes; use policy 3 with source-only fields (README).
 - Duplicate `node.id` or overlapping `cluster.owned_pool` is not detected by
   the software (no peer channel); compare `cluster.config_digest` in the
   SIEM (POAM-017(c)).
 
-### Cluster high availability (`feat/cluster-ha`, unreleased)
+### Cluster high availability
 
-Tested in-process (loopback mTLS, simulated clocks and links); the three-VM
-test (LINUX_VERIFICATION L19–L23) is not yet run.
+Tested in-process (loopback mTLS, simulated clocks and links) and on three
+VMs (LINUX_VERIFICATION L19–L23). On v0.5.1 crash takeover passes, but a
+planned failback can cut off subscribers first seen during the outage: their
+block stays on one node while ECMP sends them to the other (POAM-017(b)).
 
 ```mermaid
 flowchart LR
@@ -565,8 +569,8 @@ flowchart LR
   `Ctl::step_release`): the slice is Fenced at once, steps of about 5 ms alternate with
   adoption steps, blocks return to the pool only after every release record is queued,
   `HandoverFence` follows the last step and the slice ends Inactive; each slice cursor
-  scans every `bib4` shard (N slices = N scans). No VM trials of the new election yet
-  (POAM-007 (2) open).
+  scans every `bib4` shard (N slices = N scans). VM trials of the new election:
+  50 of 50 leader crashes within 5 s on small tables (POAM-007 (2) open for scale).
 
 ## Trust boundaries
 

@@ -460,6 +460,26 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   allocate/adopt records, and no block is ever held by two nodes. Such a
   subscriber is not mis-steered on either node. Its blocks drift back to a
   single home as they idle out and are released.
+- **Known issue, failback (POAM-017(b))**: a subscriber that first connects
+  while a node is down can lose all connectivity when that node returns: the
+  router may send it to the returned node while its port block stays on the
+  other. Seen with the default settings on v0.5.1. Set
+  `failback_delay_secs = 0` (manual failback) to choose when this can happen;
+  it does not prevent it. Watch `plat_cluster_steer_missteered_total` after
+  a failback.
+- **ECMP hash**: the router must hash the IPv6 side on the source address
+  only. On a Linux router the default policy 0 also uses the flow label and
+  splits a subscriber across nodes. Use:
+
+  ```bash
+  sudo sysctl -w net.ipv6.fib_multipath_hash_fields=0x1 net.ipv6.fib_multipath_hash_policy=3
+  ```
+
+- **Do not restart both nodes together**: a node that takes over slices
+  without a synced copy holds back their port blocks for
+  `takeover_quarantine_secs` (default 600), and new subscribers can be
+  refused (`port_exhausted`) until then. Restart one node, wait until it is
+  in sync, then the other.
 - **Failback** waits for `failback_delay_secs` **and** until the returning
   member reports every slice it backs up in sync (`plat_cluster_slices{state="backup_syncing"} 0`
   on that member). A backup that sees a replication gap asks its primary for
