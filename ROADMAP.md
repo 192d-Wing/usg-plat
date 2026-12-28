@@ -38,8 +38,9 @@ Ordered by value for the effort, with what each needs.
 3. **HA: keep subscribers on the node that holds their block (POAM-017(b)).**
    The v0.5.1 VM runs (2026-12-27) passed crash takeover and 50 of 50 leader
    crashes, but a planned failback cut off 2 to 4 of 8 subscribers first seen
-   during the outage. Needs a design (forward to the owner, or home-aware
-   slice and block choice), then F5 and F12 re-run. Also left: takeover time
+   during the outage. `steering.mode = "count"` is the documented workaround
+   (new connections only). The proposed fix is forwarding to the owner
+   (`steering.mode = "forward"`), then F5 and F12 re-run. Also left: takeover time
    with large tables (POAM-007 (2)) and the 27–29 s pause of a surviving TCP
    flow in F1.
 

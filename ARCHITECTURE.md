@@ -540,8 +540,10 @@ flowchart LR
   handover source. All members share one trust domain (POAM-032).
 - **Steering**: every node keeps a subscriber directory (`SubHome`/`SubGone`);
   on subscriber creation a remote home is counted and, by default with HA,
-  dropped (`missteered`). Forwarding to the owner is phase 2
-  (POAM-017(b)).
+  dropped (`missteered`). With `mode = "count"` the receiving node serves
+  new flows itself, from its own blocks. TCP segments without a mapping are
+  dropped before this check (`tcp_no_state`) in both modes. Forwarding to
+  the owner is phase 2 (POAM-017(b)).
 - **Routes**: platd does not speak BGP. Serialized out-of-process hooks
   (`<slice-cidr> <epoch> <reason>`, cleared environment, own process group,
   killed on timeout, directory ownership re-checked before each exec) plus

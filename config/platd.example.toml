@@ -52,6 +52,8 @@ node_count = 1
 #
 # [cluster.steering]
 # mode = "drop"                 # "count" | "drop"; default drop with HA, count without
+#                               # "count" serves subscribers homed on another node
+#                               # locally (README, known issue after failback)
 
 [translation]
 # RFC 6052 prefix. This example uses a /96 inside the RFC 8215 local-use

@@ -463,10 +463,26 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
 - **Known issue, failback (POAM-017(b))**: a subscriber that first connects
   while a node is down can lose all connectivity when that node returns: the
   router may send it to the returned node while its port block stays on the
-  other. Seen with the default settings on v0.5.1. Set
-  `failback_delay_secs = 0` (manual failback) to choose when this can happen;
-  it does not prevent it. Watch `plat_cluster_steer_missteered_total` after
-  a failback.
+  other, or the reverse. Seen with the default settings on v0.5.1; the one
+  outage timed on the test VMs lasted 2 h 19 min, and it can last longer
+  while the IPv4 side keeps sending. From the
+  code, the same can follow a crash with three or more members (untested).
+  Watch `plat_cluster_steer_missteered_total` and
+  `plat_drops_total{reason="tcp_no_state"}` after a failback; the first does
+  not count TCP segments of existing connections. Two settings help, neither
+  is a fix:
+  - `mode = "count"` under `[cluster.steering]`, on every node: the node that
+    receives the subscriber serves its **new** connections. TCP connections
+    already open on the other node still die. The subscriber can then have
+    one IPv4 address per node, its UDP flows can change address and port, and
+    per-subscriber limits apply per node. Both addresses are attributed by
+    their own audit records.
+  - `failback_delay_secs = 0` (manual failback) lets you choose when it can
+    happen.
+
+  Both are read at start, and restarting a node moves its slices, which can
+  itself trigger the problem. Change them in a maintenance window, one node
+  at a time, waiting until the restarted node is in sync.
 - **ECMP hash**: the router must hash the IPv6 side on the source address
   only. On a Linux router the default policy 0 also uses the flow label and
   splits a subscriber across nodes. Use:

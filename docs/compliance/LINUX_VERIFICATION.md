@@ -592,8 +592,55 @@ the node that holds the port block (audit records):
   measurement, the comparison predicted all 8 outcomes: the two subscribers
   sent to A with their block on B lost every flow, and 0 of 2 new
   connections each succeeded (`tcp_no_state` and `missteered` on A).
-- Not measured: how long the outage lasts (expected: until the old blocks
-  idle out). Not tested separately: that F12 has the same cause.
+- Not tested separately: that F12 has the same cause.
+
+**`steering.mode = "count"` as a workaround (v0.5.1, 2026-12-28).**
+`PLAT_STEERING=count steer-check.sh during`, four runs, subscribers first
+seen while A was down, `session_hints = "tcp"`, edge packets captured:
+
+| Run | Subscribers whose open TCP flows died | New connections | Attribution violations |
+|-----|---------------------------------------|-----------------|------------------------|
+| 1 | 3 of 8 | 2/2 for all 8 | 0 (209,607 packets) |
+| 2 | 5 of 8 | 2/2 for all 8 | 0 (173,070 packets) |
+| 3 | 3 of 8 | 2/2 for all 8 | 0 (210,166 packets) |
+| 4 | 3 of 8 | 2/2 for all 8 | 0 (211,690 packets) |
+
+- `count` restores new connections, not open TCP flows. Every affected
+  subscriber got a block on a second IPv4 address.
+- The loss follows from the edge's choice and the owner of the subscriber's
+  first block for all 32 outcomes, in both directions (sent to A with the
+  block on B, and the reverse). For runs 1 to 3 that comparison was
+  recomputed from the saved records: the script first counted later blocks
+  too and reported runs 2 and 3 as FAIL for one subscriber each. The rule is
+  corrected in `steer-check.sh`; run 4 used the corrected script and passed.
+- In run 1 an unaffected subscriber also got a second block, on B, as its
+  slice was handed to A.
+- Control with the default `drop`, subscribers first seen with both nodes up
+  (one run): 0 of 8 lost, new connections 2/2 for all 8, 0 violations
+  (267,463 packets).
+
+**How long the outage lasts (default `drop` and timers, one run,
+2026-12-28).** `WATCH_SECS=9000 steer-check.sh during`: 3 of 8 subscribers
+lost their flows and were refused new connections, in both directions. The
+probe, once a minute, found all three refused until they could all connect
+again, 8319 s after the first probe.
+
+- From the audit records: handover at 08:39:54 UTC, the three blocks released
+  at 10:58:45–10:58:46 (2 h 19 min later), new blocks at 10:59:23.
+- That is about 830 s more than `tcp_established_secs` (7440 s) plus the 60 s
+  block linger. Retransmissions from the IPv4 server, which keep refreshing
+  the old sessions, would explain it; packets were not captured during the
+  wait, so this is not confirmed.
+- The test clients had given up their old flows. An IPv4 peer that keeps
+  sending can extend the outage further; there is no upper bound.
+- The script reported this run as FAIL: `attrib-check.sh` listed 3
+  violations. They were a fault of the checker, not of attribution. Its 5 ms
+  clock allowance moved each packet later, and so moved three packets that B
+  sent up to 4.8 ms before its release records past them. Without the
+  allowance the same records give 0 violations. The checker now accepts a
+  packet whose block was open at any time within the allowance (regression
+  cases in `deploy-scripts-test.sh`); re-run on the saved records of all six
+  runs of the day it reports 0 violations (this run: 209,892 packets).
 
 **Unfair start of the first `tcp_udp` F1.** Setup restarted both nodes 4 s
 apart. A then took over 10 slices not in sync and held back all 2016 blocks
@@ -605,7 +652,14 @@ a minute into that hold, with `port_exhausted` drops. The hold is by design
 flow paused for 27–29 s (`tcp_max_gap_ms` 28,655 and 27,374). Not asserted by
 the script and not explained.
 
-Raw records (not in the repository): `target/cluster-ha-test/v0.5.1-run2/`.
+Raw records: those of 2026-12-27 (`target/cluster-ha-test/v0.5.1-run2/`:
+captures, audit files, per-flow results) were lost when `target/` was
+cleared. What remains is the console output of every F1, F5, F12 and
+leader-crash run above except the clean-start `tcp_udp` F1
+(`target/cluster-ha-test/v0.5.1-surviving-logs/`); that F1 and the
+2026-12-27 steering checks have only the figures in this section. Records of
+2026-12-28: `target/cluster-ha-test/v0.5.1-stage1/`. None are in the
+repository.
 
 Result: **F1 and leader crash PASS; F5 and F12 FAIL.**
 

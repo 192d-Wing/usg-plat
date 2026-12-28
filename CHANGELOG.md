@@ -8,8 +8,12 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
 - Cluster HA (CP-10, POAM-017(b)), present in v0.5.1: after a planned
   failback, subscribers first seen while a node was down can lose all
   connectivity, because the router sends them to one node while their port
-  block stays on the other. `failback_delay_secs = 0` makes failback manual;
-  it does not prevent the loss.
+  block stays on the other. It lasted 2 h 19 min in the one run that
+  measured it (default timers). Workaround: `cluster.steering.mode = "count"`
+  restores new connections; TCP connections already open on the other node
+  still die, and a subscriber can get one IPv4 address per node (README).
+  `failback_delay_secs = 0` makes failback manual; it does not prevent the
+  loss.
 
 ### Documentation
 - Three-VM cluster results for v0.5.1 (LINUX_VERIFICATION L19, L21): crash
@@ -23,6 +27,8 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   the bed, UDP push flows, per-subscriber results, an INVALID verdict on
   clock jumps; new `election-trials.sh` (three data members) and
   `steer-check.sh` (edge choice against block owner).
+- `attrib-check.sh -t`: the clock allowance no longer reports a packet sent
+  just before a block release as a violation.
 
 ### Fixed
 - Shutdown (SC-5, AU-12): the revocation refresher checked for a stop only
