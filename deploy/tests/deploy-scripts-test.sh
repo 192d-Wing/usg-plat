@@ -777,6 +777,14 @@ printf '2026-10-29T10:00:00.500000Z 192.0.2.17 1100\n' >"$WORK/pk2.txt"
 if sh "$CHECK" -p "$WORK/pk2.txt" "$A1" "$B1" >"$WORK/ac.out" 2>&1; then fail "attrib-check missed a packet before allocate"
 elif grep -q 'before any allocate/adopt' "$WORK/ac.out"; then pass "attrib-check: packet before allocate/adopt detected"
 else fail "attrib-check packet output: $(cat "$WORK/ac.out")"; fi
+# -t: block 1536-2047 of plat-1 is released at 02.000000 (no later holder until 06).
+printf '2026-10-29T10:00:01.998000Z 192.0.2.17 1600\n2026-10-29T10:00:00.997000Z 192.0.2.17 1100\n' >"$WORK/pk3.txt"
+if sh "$CHECK" -p "$WORK/pk3.txt" -t 5 "$A1" "$B1" >"$WORK/ac.out" 2>&1; then pass "attrib-check: -t accepts a packet just before a release or an allocate"
+else fail "attrib-check -t moved a packet past its release: $(cat "$WORK/ac.out")"; fi
+printf '2026-10-29T10:00:02.000100Z 192.0.2.17 1600\n2026-10-29T10:00:00.994000Z 192.0.2.17 1100\n' >"$WORK/pk4.txt"
+if sh "$CHECK" -p "$WORK/pk4.txt" -t 5 "$A1" "$B1" >"$WORK/ac.out" 2>&1; then fail "attrib-check -t missed packets outside the allowance"
+elif grep -q ' 2 violation' "$WORK/ac.out"; then pass "attrib-check: -t still detects a packet after a release and one too early"
+else fail "attrib-check -t output: $(cat "$WORK/ac.out")"; fi
 set +e
 sh "$CHECK" >/dev/null 2>&1
 r=$?

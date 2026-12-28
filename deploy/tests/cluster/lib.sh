@@ -349,7 +349,7 @@ key_file = "/etc/plat/tls/cluster.key"
 ca_file = "/etc/plat/tls/ca.crt"
 
 [cluster.steering]
-mode = "drop"
+mode = "${PLAT_STEERING:-drop}"
 CFG
     # PLAT_XDP=1 (xdp-setup.sh, f14): the XDP fast path on the overlay, in
     # generic mode (VXLAN has no driver XDP). deadline_ms <= lease_ms x
