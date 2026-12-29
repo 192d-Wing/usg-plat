@@ -179,6 +179,9 @@ struct SliceAlloc {
     wanted: VecDeque<u32>,
     /// In `Sliced::avail`.
     listed: bool,
+    /// The current view gives this slice to this node
+    /// ([`Pool::set_slice_own`]).
+    own: bool,
 }
 
 impl SliceAlloc {
@@ -273,6 +276,12 @@ struct Sliced {
     /// Read only when an allocation fails.
     held: AtomicU64,
     reserve_ahead: usize,
+    /// Slices with `SliceAlloc::own` set that are not Active. Changed only
+    /// with the slice's mutex held, by exactly the two functions that change
+    /// one of its inputs ([`Pool::set_slice_state`],
+    /// [`Pool::set_slice_own`]), so it cannot drift from them. Written on
+    /// ownership changes, read on the steering miss path.
+    own_inactive: CachePadded<AtomicU32>,
 }
 
 impl Sliced {
@@ -366,6 +375,7 @@ impl Pool {
                     require_reserve: false,
                     wanted: VecDeque::with_capacity(usize::from(reserve_ahead.max(1))),
                     listed: false,
+                    own: false,
                 };
                 for i in 0..size {
                     for b in 0..bpa {
@@ -389,6 +399,7 @@ impl Pool {
                 gated: AtomicU32::new(0),
                 held: AtomicU64::new(0),
                 reserve_ahead: usize::from(reserve_ahead.max(1)),
+                own_inactive: CachePadded::new(AtomicU32::new(0)),
             })),
             free: Vec::new(),
             avail: CachePadded::new(Mutex::new(VecDeque::new())),
@@ -627,6 +638,9 @@ impl Pool {
             if g.require_reserve {
                 s.gated.fetch_sub(1, Ordering::Relaxed);
             }
+            if g.own {
+                s.own_inactive.fetch_add(1, Ordering::Relaxed);
+            }
         }
         let gen_slot = s.gens.get(usize::from(id))?;
         if st != SliceState::Active
@@ -646,6 +660,10 @@ impl Pool {
             mi.slice_state(id, st, generation);
         }
         if st == SliceState::Active {
+            if g.own {
+                // Release: see `own_slices_active`.
+                s.own_inactive.fetch_sub(1, Ordering::Release);
+            }
             self.owned_blocks.fetch_add(blocks, Ordering::Relaxed);
             self.free_blocks.fetch_add(ready, Ordering::Relaxed);
             if g.require_reserve {
@@ -654,6 +672,41 @@ impl Pool {
             Self::relist(s, id, &mut g);
         }
         Some(old)
+    }
+
+    /// Records whether the current view gives slice `id` to this node (one
+    /// slice mutex; control plane only).
+    pub(crate) fn set_slice_own(&self, id: SliceId, own: bool) {
+        let Some(s) = &self.sliced else { return };
+        let (Some(m), Some(flag)) = (s.slices.get(usize::from(id)), s.state.get(usize::from(id))) else { return };
+        let mut g = m.lock();
+        if std::mem::replace(&mut g.own, own) == own || flag.load(Ordering::Relaxed) == SliceState::Active as u8 {
+            return;
+        }
+        if own {
+            s.own_inactive.fetch_add(1, Ordering::Relaxed);
+        } else {
+            s.own_inactive.fetch_sub(1, Ordering::Release);
+        }
+    }
+
+    /// Every slice the view gives this node is Active: one load, whatever
+    /// the number of slices (SC-5). Acquire: what an adoption imported
+    /// before its slice became Active is visible.
+    pub(crate) fn own_slices_active(&self) -> bool {
+        self.sliced.as_ref().is_none_or(|s| s.own_inactive.load(Ordering::Acquire) == 0)
+    }
+
+    /// [`Pool::own_slices_active`] recomputed from every slice (test
+    /// support).
+    #[cfg(any(test, feature = "model"))]
+    pub(crate) fn own_slices_active_scan(&self) -> bool {
+        self.sliced.as_ref().is_none_or(|s| {
+            s.slices.iter().zip(&s.state).all(|(m, f)| {
+                let g = m.lock();
+                !g.own || f.load(Ordering::Relaxed) == SliceState::Active as u8
+            })
+        })
     }
 
     fn relist(s: &Sliced, id: SliceId, g: &mut SliceAlloc) {
@@ -1254,6 +1307,51 @@ mod tests {
     fn sliced() -> Pool {
         let m = SliceMap::new(&[Ipv4Cidr::new([10, 0, 0, 0].into(), 30).unwrap()], 31).unwrap();
         Pool::new_sliced(&m, 1024, 1024 + 2 * 64 - 1, 64, 2).unwrap()
+    }
+
+    /// The "own slices Active" count follows every state and owner change,
+    /// repeated ones included, also when both change at the same time.
+    #[test]
+    fn own_slices_active_never_goes_stale() {
+        const ST: [SliceState; 4] =
+            [SliceState::Inactive, SliceState::Active, SliceState::Fenced, SliceState::Adopting];
+        let p = Arc::new(sliced());
+        assert!(p.own_slices_active());
+        let mut x = 0x9e37_79b9u32;
+        let mut seen = [0; 2];
+        for i in 0..4000 {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let (id, v) = ((x >> 8) as u16 % 2, x >> 16);
+            if v & 4 == 0 {
+                p.set_slice_state(id, ST[(v & 3) as usize]);
+            } else {
+                p.set_slice_own(id, v & 1 == 0);
+            }
+            assert_eq!(p.own_slices_active(), p.own_slices_active_scan(), "step {i}");
+            seen[usize::from(p.own_slices_active())] += 1;
+        }
+        assert!(seen.iter().all(|n| *n > 100), "{seen:?}");
+        for round in 0..50usize {
+            std::thread::scope(|s| {
+                for t in 0..4usize {
+                    let p = &p;
+                    s.spawn(move || {
+                        for k in 0..200 {
+                            let id = (k % 2) as u16;
+                            if t % 2 == 0 {
+                                p.set_slice_state(id, ST[(k / 2 + t + round) % 4]);
+                            } else {
+                                p.set_slice_own(id, (k / 2 + t + round) % 3 == 0);
+                            }
+                        }
+                    });
+                }
+            });
+            assert_eq!(p.own_slices_active(), p.own_slices_active_scan(), "round {round}");
+        }
+        (0..2).for_each(|id| p.set_slice_own(id, false));
+        assert!(p.own_slices_active());
+        assert_eq!(p.sliced.as_ref().unwrap().own_inactive.load(Ordering::Relaxed), 0, "no drift");
     }
 
     #[test]

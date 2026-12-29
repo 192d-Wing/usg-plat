@@ -148,6 +148,13 @@ impl State {
         self.release_run(r, &mut Budget::new(Some(deadline), ADOPT_STEP_MAX_ITEMS))
     }
 
+    /// [`State::release_step`] that ends after about `items` work items, so
+    /// a test can run traffic between single units (test support).
+    #[cfg(any(test, feature = "model"))]
+    pub fn release_step_items(&self, r: &mut Release, items: usize) -> ReleaseStep {
+        self.release_run(r, &mut Budget::new(None, items))
+    }
+
     /// [`State::release_step`] to completion without a deadline (shutdown,
     /// tests, the one-shot wrapper). Never waits on the audit queue: a
     /// record refused earlier and every later one is emitted (lost and
@@ -235,6 +242,7 @@ mod tests {
             slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
             self_id: 1,
             steering: SteeringMode::Drop,
+            steer_prefixes: Vec::new(),
             directory: Arc::new(Directory::new(16, 1000)),
             tcp_adopt_secs: 300,
             session_hints: false,

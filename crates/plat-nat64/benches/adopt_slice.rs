@@ -108,6 +108,7 @@ fn node_hu(cfg: &Config, slice_len: u8, hints: bool, udp: bool) -> Node {
         slices: slices.clone(),
         self_id: 0,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(16, 1000)),
         tcp_adopt_secs: 300,
         session_hints: hints,

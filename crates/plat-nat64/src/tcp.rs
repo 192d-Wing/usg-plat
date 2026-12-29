@@ -46,6 +46,12 @@ pub enum Timer {
     Keep,
 }
 
+/// The first segment of a connection: SYN without ACK or FIN (RST is handled
+/// before).
+fn opens(flags: u8) -> bool {
+    flags & (SYN | ACK | FIN) == SYN
+}
+
 /// Initial state for a session created by `side` (RFC 6146 §3.5.2.2), or
 /// `None` if only a SYN may create state.
 pub fn initial(side: Side, flags: u8) -> Option<TcpState> {
@@ -66,21 +72,35 @@ pub fn pickup(flags: u8) -> TcpState {
     if flags & FIN != 0 { TcpState::PickupFin } else { TcpState::Pickup }
 }
 
-/// A transition that makes a connection ESTABLISHED for the first time
-/// (from V6 INIT, V4 INIT or Pickup): the one point a session hint is
-/// emitted (POAM-028). TRANS → ESTABLISHED (an ACK after a RST) and the
-/// FIN states never count, so a remote cannot mint hints by looping RST
-/// and ACK.
-pub fn first_established(from: TcpState, to: TcpState) -> bool {
-    to == TcpState::Established && matches!(from, TcpState::V6Init | TcpState::V4Init | TcpState::Pickup)
+/// Whether a transition makes a session hint due (POAM-028): the session
+/// became ESTABLISHED from V6 INIT, V4 INIT, Pickup or TRANS. TRANS counts
+/// for a packet of either side: a reset session is not exported, so a
+/// snapshot taken meanwhile has removed its hint at the backup although the
+/// connection goes on. A session can pass here at packet rate (reopened, or
+/// RST and ACK in a loop), so the caller limits repeats.
+pub fn hint_due(from: TcpState, to: TcpState) -> bool {
+    use TcpState::*;
+    to == Established && matches!(from, V6Init | V4Init | Pickup | Trans)
 }
 
 /// Advances the state machine for one packet.
 ///
 /// COMPLIANCE MAPPING:
 /// - RFC 6146 §3.5.2.2 - TCP session state machine
+/// - RFC 6146 §3.5.2.2 - documented deviation: a SYN in V6 FIN + V4 FIN RCV
+///   starts a new connection on the same 5-tuple. The RFC forwards all
+///   packets and gives expiry as the only exit, as does RFC 7857 §2, so the
+///   new connection would end with TCP_TRANS of the closed one, against RFC
+///   5382 REQ-5 (TCP_EST for an established connection)
+/// - RFC 5382 §4.3 - address and port-dependent filtering permits an inbound
+///   SYN during TIME_WAIT to open a new connection
 /// - NIST 800-53: SC-10 - a RST cannot extend an INIT/BOTH-FIN/TRANS
-///   session's lifetime
+///   session's lifetime. A SYN extends a closed session by TCP_TRANS, also
+///   one from the IPv4 side alone: under address and port-dependent
+///   filtering its exact remote endpoint (or a sender forging it) can so
+///   keep a closed session and its port; under the other filters any port of
+///   that address already can. It never reaches TCP_EST without the
+///   subscriber's SYN
 pub fn step(s: TcpState, side: Side, flags: u8) -> (TcpState, Timer) {
     use TcpState::*;
     if flags & RST != 0 {
@@ -105,6 +125,11 @@ pub fn step(s: TcpState, side: Side, flags: u8) -> (TcpState, Timer) {
         (V6FinRcv, Side::V4) if fin => (BothFinRcv, Timer::Transitory),
         (V4FinRcv, Side::V6) if fin => (BothFinRcv, Timer::Transitory),
         (V6FinRcv | V4FinRcv, _) => (s, Timer::Established),
+        // The old connection is over: the same state and lifetime as a
+        // session created by this SYN. A SYN-ACK or a late segment of the
+        // old connection does not count.
+        (BothFinRcv, Side::V6) if opens(flags) => (V6Init, Timer::Transitory),
+        (BothFinRcv, Side::V4) if opens(flags) => (V4Init, Timer::Transitory),
         (BothFinRcv, _) => (BothFinRcv, Timer::Keep),
         // RFC-002 / SEC-8: only the IPv4 peer's answer proves the picked-up
         // connection is live; the IPv6 side alone never extends it.
@@ -126,21 +151,22 @@ pub fn step(s: TcpState, side: Side, flags: u8) -> (TcpState, Timer) {
 mod tests {
     use super::*;
 
-    /// POAM-028 / SC-5: only the first establish emits a session hint.
+    /// POAM-028: a hint is due when a session becomes ESTABLISHED, not while
+    /// it is or from a FIN state.
     #[test]
-    fn trans_to_established_is_not_a_first_establish() {
+    fn hint_is_due_on_becoming_established() {
         use TcpState::*;
         let (e, _) = step(V6Init, Side::V4, SYN | ACK);
-        assert!(first_established(V6Init, e));
-        assert!(first_established(V4Init, step(V4Init, Side::V6, SYN).0));
-        assert!(first_established(Pickup, step(Pickup, Side::V4, ACK).0));
+        assert!(hint_due(V6Init, e));
+        assert!(hint_due(V4Init, step(V4Init, Side::V6, SYN).0));
+        assert!(hint_due(Pickup, step(Pickup, Side::V4, ACK).0));
         let (t, _) = step(Established, Side::V4, RST);
         assert_eq!(t, Trans);
         let (back, _) = step(t, Side::V6, ACK);
         assert_eq!(back, Established);
-        assert!(!first_established(t, back));
+        assert!(hint_due(t, back));
         for s in [V6FinRcv, V4FinRcv, BothFinRcv, Established] {
-            assert!(!first_established(s, Established));
+            assert!(!hint_due(s, Established));
         }
     }
 
@@ -157,7 +183,7 @@ mod tests {
         assert_eq!(step(Pickup, Side::V6, FIN), (PickupFin, Timer::Transitory));
         assert_eq!(step(s, Side::V4, ACK), (V6FinRcv, Timer::Established));
         assert_eq!(step(s, Side::V4, FIN | ACK), (BothFinRcv, Timer::Transitory));
-        assert!(!first_established(s, Established));
+        assert!(!hint_due(s, Established));
     }
 
     #[test]
@@ -183,6 +209,34 @@ mod tests {
         assert_eq!(step(V6Init, Side::V6, SYN), (V6Init, Timer::Transitory));
         assert_eq!(step(V4Init, Side::V4, SYN), (V4Init, Timer::Transitory));
         assert_eq!(step(V6Init, Side::V6, 0x10), (V6Init, Timer::Keep));
+    }
+
+    /// A new connection on the 5-tuple of a closed one gets its own lifetime
+    /// and session hint; nothing else leaves BOTH FIN RCV.
+    #[test]
+    fn syn_after_both_fins_starts_a_new_connection() {
+        use TcpState::*;
+        for (side, init, peer) in [(Side::V6, V6Init, Side::V4), (Side::V4, V4Init, Side::V6)] {
+            assert_eq!(step(BothFinRcv, side, SYN), (init, Timer::Transitory));
+            assert_eq!(step(init, peer, SYN | ACK), (Established, Timer::Established));
+            assert!(hint_due(init, Established));
+            for f in [ACK, FIN | ACK, SYN | ACK, SYN | FIN, RST, SYN | RST, 0] {
+                assert_eq!(step(BothFinRcv, side, f), (BothFinRcv, Timer::Keep), "flags {f:#x}");
+            }
+        }
+    }
+
+    /// SEC-VM2-005: any packet but a RST ends TRANS and makes a hint due.
+    #[test]
+    fn every_return_from_trans_makes_a_hint_due() {
+        use TcpState::*;
+        for side in [Side::V6, Side::V4] {
+            for f in [SYN, SYN | ACK, ACK, FIN | ACK, 0] {
+                let (n, _) = step(Trans, side, f);
+                assert!(hint_due(Trans, n), "{side:?} {f:#x}");
+            }
+            assert!(!hint_due(Trans, step(Trans, side, RST).0));
+        }
     }
 
     #[test]

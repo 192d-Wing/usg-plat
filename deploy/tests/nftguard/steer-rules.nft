@@ -1,0 +1,4 @@
+iifname { "eth1", "bond0.20" } oifname "plat0" ip6 saddr { 2001:db8:100::/40 } ip6 daddr 2001:db8:5e:1::/96 accept comment "plat-steer-in"
+iifname { "eth1", "bond0.20" } oifname "plat0" ip6 daddr 2001:db8:5e:1::/96 icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept comment "plat-steer-in-icmp"
+iifname "plat0" oifname { "eth1", "bond0.20" } ip6 saddr { 2001:db8:100::/40 } ip6 daddr { 2001:db8:5e:2::/96, 2001:db8:5e:3::/96 } accept comment "plat-steer-out"
+iifname "plat0" oifname { "eth1", "bond0.20" } ip6 daddr { 2001:db8:5e:2::/96, 2001:db8:5e:3::/96 } icmpv6 type { destination-unreachable, packet-too-big, time-exceeded, parameter-problem } accept comment "plat-steer-out-icmp"

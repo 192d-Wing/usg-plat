@@ -22,6 +22,13 @@ node_count = 1
 # peer_addr = "198.51.100.11:7946"
 # identity = "dns:plat-01.cluster.example"   # typed, exact match
 # weight = 1                    # 1..=100
+# steer_prefix = "2001:db8:5e:1::/96"  # needed on every member for steering
+#                               # mode "forward", valid with any mode: a /96 of
+#                               # its own per member, routed to that member over
+#                               # the cluster network, outside nat64_prefix and
+#                               # client_prefixes, without any peer_addr, the
+#                               # listen and witness addresses or icmp_source_v6
+#                               # in it (not in the digest)
 #
 # [cluster.ha]
 # enabled = true
@@ -51,9 +58,18 @@ node_count = 1
 # ca_file = "/etc/plat/tls/cluster-ca.pem"
 #
 # [cluster.steering]
-# mode = "drop"                 # "count" | "drop"; default drop with HA, count without
-#                               # "count" serves subscribers homed on another node
-#                               # locally (README, known issue after failback)
+# mode = "drop"                 # "count" | "drop" | "forward"; default drop with HA,
+#                               # count without. "count" serves subscribers homed on
+#                               # another node locally (README, known issue after
+#                               # failback). "forward" sends their packets to the
+#                               # owner, unencrypted: use an isolated cluster network.
+#                               # It needs HA, a steer_prefix on every member,
+#                               # translation.cluster_interfaces and
+#                               # paired pooling in [nat64] (in the digest: change
+#                               # it on all members together). Set those on every
+#                               # node first, then change the mode node by node.
+#                               # translation.ipv6_mtu must not exceed the MTU of
+#                               # the path between the members.
 
 [translation]
 # RFC 6052 prefix. This example uses a /96 inside the RFC 8215 local-use
@@ -62,6 +78,8 @@ node_count = 1
 # (see allow_non_global_destinations).
 nat64_prefix = "64:ff9b:1::/96"
 client_prefixes = ["2001:db8:100::/40"]
+# ipv6_mtu also limits packets sent on to another member (steering mode
+# "forward"): longer ones get Packet Too Big.
 ipv6_mtu = 1500
 ipv4_mtu = 1500
 # RFC 7915 §4: DF=0 IPv4 packets larger than this (after translation) are
@@ -95,13 +113,15 @@ send_param_problem = true
 send_source_route_failed = false
 # Source of locally generated ICMPv6 errors (RFC 4443 §2.2). Unset: the
 # synthesized destination of the offending packet. Must lie outside the
-# client prefixes and the NAT64 prefix.
+# client prefixes, the NAT64 prefix and every steer_prefix.
 # icmp_source_v6 = "2001:db8:ffff::1"
 # Cross-node hairpinning (RFC 6146 §3.8 across cluster nodes). Off by
 # default: a wire IPv4 packet sourced from any nat64.pool address is spoofed
 # and dropped (src_not_allowed). On: pool sources are accepted only via the
 # cluster-internal interfaces below; plat-tun-setup.sh drops them on every
 # other interface and platd refuses to start without that guard (POAM-024).
+# cluster_interfaces is also valid with cluster.members.steer_prefix and
+# required for cluster.steering.mode = "forward".
 cross_node_hairpin = false
 # cluster_interfaces = ["eth1"]
 

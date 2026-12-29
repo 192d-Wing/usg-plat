@@ -26,6 +26,7 @@ const SERVER: u32 = 0xc633_6407; // 198.51.100.7
 const SYN: u8 = 0x02;
 const ACK: u8 = 0x10;
 const RST: u8 = 0x04;
+const FIN: u8 = 0x01;
 /// Two blocks of 32256 ports per address.
 const BIG_BLOCKS: (&str, &str) = ("port_block_size = 512", "port_block_size = 32256");
 
@@ -57,6 +58,7 @@ fn node_full(extra: &[(&str, &str)], ring: usize, steering: SteeringMode, id: u1
         slices,
         self_id: id,
         steering,
+        steer_prefixes: Vec::new(),
         directory: dir.clone(),
         tcp_adopt_secs: 300,
         session_hints: hints,
@@ -673,6 +675,7 @@ fn paired_subscribers_under_connection_load_get_reserved_blocks() {
         slices,
         self_id: 0,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(16, 1000)),
         tcp_adopt_secs: 300,
         session_hints: false,
@@ -1564,8 +1567,9 @@ fn stream_shadow(a: &Node, hinted: bool) -> Shadow {
     shadow
 }
 
-/// CP-10, SC-5: a hint is emitted once per connection, when it first
-/// becomes ESTABLISHED; ACK traffic and TRANS → ESTABLISHED never emit.
+/// CP-10, SC-5: a hint is emitted when a session becomes ESTABLISHED; ACK
+/// traffic never emits, and a remote looping RST and ACK gets one more hint
+/// per limit interval, not one per loop.
 #[test]
 fn hint_emitted_once_on_establish() {
     let mut a = node_h(&[], 0, true);
@@ -1580,14 +1584,200 @@ fn hint_emitted_once_on_establish() {
     let h = hints_of(&drain(&a));
     let slice = (v4 & 3) as u16;
     assert_eq!(h, vec![ReplRecord::SessHint { slice, proto: 6, v4, port4: p4, raddr: SERVER, rport: 443 }]);
-    // RST then ACK: TRANS → ESTABLISHED, no new hint (T3).
-    run(&mut a.fx, &tcp4(SERVER, 443, v4, p4, RST | ACK)).unwrap();
-    run(&mut a.fx, &tcp6(s, 4000, SERVER, 443, ACK)).unwrap();
-    run(&mut a.fx, &tcp4(SERVER, 443, v4, p4, ACK)).unwrap();
+    // RST then ACK: TRANS → ESTABLISHED makes a hint due, but not within the
+    // limit after the last one (T3, SEC-VM2-005).
+    let rst_ack = |a: &mut Node| {
+        for _ in 0..100 {
+            run(&mut a.fx, &tcp4(SERVER, 443, v4, p4, RST | ACK)).unwrap();
+            run(&mut a.fx, &tcp4(SERVER, 443, v4, p4, ACK)).unwrap();
+        }
+    };
+    rst_ack(&mut a);
     assert!(hints_of(&drain(&a)).is_empty());
+    a.fx.clock.advance(Duration::from_secs(64));
+    rst_ack(&mut a);
+    assert_eq!(hints_of(&drain(&a)), h);
     // UDP never emits.
     run(&mut a.fx, &udp6(s, 5000, SERVER, 53, b"q")).unwrap();
     assert!(hints_of(&drain(&a)).is_empty());
+}
+
+/// Both FINs of `sub(1, 1):4000 → SERVER:443`.
+fn close(a: &mut Node, (v4, p4): (u32, u16)) {
+    run(&mut a.fx, &tcp6(sub(1, 1), 4000, SERVER, 443, FIN | ACK)).unwrap();
+    run(&mut a.fx, &tcp4(SERVER, 443, v4, p4, FIN | ACK)).unwrap();
+}
+
+/// CP-10, SC-5: a connection reopened on its 5-tuple is exported like any
+/// other. Its hint waits until about 61 s after the last one, then its next packet
+/// sends it, once.
+#[test]
+fn reopened_connection_is_hinted_again() {
+    for reset in [false, true] {
+        let mut a = node_h(&[], 0, true);
+        start_all(&a);
+        let m = establish(&mut a, 1, 4000);
+        let slice = (m.0 & 3) as u16;
+        let exported = |a: &Node| {
+            let (recs, _) = a.fx.nat.state().export_slice(slice, ExportCursor::default(), 1 << 20);
+            recs.iter().filter(|r| matches!(r, SnapRecord::Sess(_))).count()
+        };
+        let end = |a: &mut Node| {
+            if reset {
+                run(&mut a.fx, &tcp4(SERVER, 443, m.0, m.1, RST | ACK)).unwrap();
+            } else {
+                close(a, m);
+            }
+        };
+        let ack = |a: &mut Node| run(&mut a.fx, &tcp6(sub(1, 1), 4000, SERVER, 443, ACK)).map(|_| ()).unwrap();
+        let one = vec![ReplRecord::SessHint { slice, proto: 6, v4: m.0, port4: m.1, raddr: SERVER, rport: 443 }];
+        assert_eq!(hints_of(&drain(&a)), one);
+        end(&mut a);
+        assert_eq!(exported(&a), 0, "closed");
+        for _ in 0..3 {
+            assert_eq!(establish(&mut a, 1, 4000), m);
+            assert_eq!(exported(&a), 1);
+            end(&mut a);
+        }
+        establish(&mut a, 1, 4000);
+        a.fx.clock.advance(Duration::from_secs(58));
+        ack(&mut a);
+        assert!(hints_of(&drain(&a)).is_empty(), "too early");
+        a.fx.clock.advance(Duration::from_secs(6));
+        for _ in 0..5 {
+            ack(&mut a);
+        }
+        assert_eq!(hints_of(&drain(&a)), one, "reset: {reset}");
+        // Later than that a reopen is hinted at once, also after the 16-bit
+        // time mark wrapped (65,536 x 1.024 s); a mark that looks recent
+        // after a wrap only puts the hint off.
+        for (idle_s, at_once) in [(64, true), (67_200, true), (67_109, false)] {
+            end(&mut a);
+            a.fx.clock.advance(Duration::from_secs(100));
+            a.fx.nat.state().sweep();
+            establish(&mut a, 1, 4000);
+            assert_eq!(hints_of(&drain(&a)), one);
+            for _ in 0..idle_s / 7000 {
+                a.fx.clock.advance(Duration::from_secs(7000));
+                ack(&mut a);
+            }
+            a.fx.clock.advance(Duration::from_secs(idle_s % 7000));
+            end(&mut a);
+            establish(&mut a, 1, 4000);
+            assert_eq!(hints_of(&drain(&a)).len(), usize::from(at_once), "{idle_s} s");
+            a.fx.clock.advance(Duration::from_secs(64));
+            ack(&mut a);
+            assert_eq!(hints_of(&drain(&a)).len(), usize::from(!at_once), "{idle_s} s");
+        }
+    }
+}
+
+/// CP-10: a connection reopened within the hint limit survives a takeover:
+/// the backup still holds the first hint, or, when a snapshot dropped it
+/// between the two connections, gets the one put off.
+#[test]
+fn reopened_connection_is_restored_on_takeover() {
+    for snapshot in [false, true] {
+        let mut a = node_h(&[], 0, true);
+        start_all(&a);
+        let m = establish(&mut a, 1, 4000);
+        let slice = (m.0 & 3) as u16;
+        let shadow = stream_shadow(&a, true);
+        close(&mut a, m);
+        if snapshot {
+            let (recs, _) = a.fx.nat.state().export_slice(slice, ExportCursor::default(), 1 << 20);
+            shadow.snapshot_begin(slice).unwrap();
+            shadow.snapshot_records(slice, &recs).unwrap();
+            shadow.snapshot_end_hinted(slice, true).unwrap();
+            assert_eq!(shadow.hint_count(slice), 0);
+        }
+        establish(&mut a, 1, 4000);
+        if snapshot {
+            a.fx.clock.advance(Duration::from_secs(64));
+            run(&mut a.fx, &tcp4(SERVER, 443, m.0, m.1, ACK)).unwrap();
+        }
+        for r in drain(&a) {
+            shadow.apply(&r, 0).unwrap();
+        }
+        let mut b = node_h(&[], 1, true);
+        let input = shadow.take(slice, 0);
+        let st = b.fx.nat.state().adopt_slice(slice, &input, meta(AcquireReason::Takeover)).unwrap();
+        assert_eq!(st.sessions_restored, 1, "snapshot: {snapshot}");
+        assert!(b.fx.nat.state().strict_tcp(slice));
+        run(&mut b.fx, &tcp4(SERVER, 443, m.0, m.1, ACK)).unwrap();
+        run(&mut b.fx, &tcp6(sub(1, 1), 4000, SERVER, 443, ACK)).unwrap();
+    }
+}
+
+/// CP-10 (SEC-VM2-005): a live connection that a stray RST put in TRANS while
+/// a snapshot was taken goes on, whichever side speaks first, and survives a
+/// strict takeover.
+#[test]
+fn stray_rst_during_a_snapshot_does_not_lose_the_connection() {
+    for (v4_first, late) in [(true, false), (false, false), (true, true), (false, true)] {
+        let mut a = node_h(&[], 0, true);
+        start_all(&a);
+        let m = establish(&mut a, 1, 4000);
+        let slice = (m.0 & 3) as u16;
+        let shadow = stream_shadow(&a, true);
+        let from4 = tcp4(SERVER, 443, m.0, m.1, ACK);
+        let from6 = tcp6(sub(1, 1), 4000, SERVER, 443, ACK);
+        // Late: the last hint is older than the limit, the new one is sent at
+        // once. Otherwise it waits for the next packet after the limit.
+        if late {
+            a.fx.clock.advance(Duration::from_secs(64));
+        }
+        run(&mut a.fx, &tcp4(SERVER, 443, m.0, m.1, RST)).unwrap();
+        let (recs, _) = a.fx.nat.state().export_slice(slice, ExportCursor::default(), 1 << 20);
+        shadow.snapshot_begin(slice).unwrap();
+        shadow.snapshot_records(slice, &recs).unwrap();
+        shadow.snapshot_end_hinted(slice, true).unwrap();
+        assert_eq!(shadow.hint_count(slice), 0);
+        run(&mut a.fx, if v4_first { &from4 } else { &from6 }).unwrap();
+        if !late {
+            assert!(hints_of(&drain(&a)).is_empty());
+            a.fx.clock.advance(Duration::from_secs(64));
+            run(&mut a.fx, &from6).unwrap();
+        }
+        for r in drain(&a) {
+            shadow.apply(&r, 0).unwrap();
+        }
+        let mut b = node_h(&[], 1, true);
+        let input = shadow.take(slice, 0);
+        b.fx.nat.state().adopt_slice(slice, &input, meta(AcquireReason::Takeover)).unwrap();
+        assert!(b.fx.nat.state().strict_tcp(slice));
+        run(&mut b.fx, &from6).unwrap();
+        run(&mut b.fx, &from4).unwrap();
+    }
+}
+
+/// SC-5 (SEC-VM2-001): one subscriber reopening its own hairpinned 5-tuple,
+/// or one to a server that plays along, at packet rate does not fill the
+/// ring that every subscriber's records share.
+#[test]
+fn reopen_loop_does_not_flood_the_ring() {
+    let mut a = node_h(&[], 0, true);
+    start_all(&a);
+    let (s1, s2) = (sub(1, 1), sub(1, 2));
+    // Both ports get their mapping from a first packet to a server.
+    let m1 = tuple4(&run(&mut a.fx, &tcp6(s1, 5001, SERVER, 443, SYN)).unwrap());
+    let m2 = tuple4(&run(&mut a.fx, &tcp6(s2, 5002, SERVER, 443, SYN)).unwrap());
+    let _ = drain(&a);
+    for _ in 0..1000 {
+        for f in [SYN, FIN | ACK] {
+            // Opened from one side only under ADF: each needs the other's SYN.
+            let _ = run(&mut a.fx, &tcp6(s1, 5001, m2.0, m2.1, f));
+            let _ = run(&mut a.fx, &tcp6(s2, 5002, m1.0, m1.1, f));
+        }
+    }
+    let m = establish(&mut a, 1, 4000);
+    for _ in 0..1000 {
+        close(&mut a, m);
+        establish(&mut a, 1, 4000);
+    }
+    assert_eq!(a.hub.dropped_total(), 0);
+    assert!(a.hub.take_dirty().is_empty());
+    assert_eq!(hints_of(&drain(&a)).len(), 3, "one per session");
 }
 
 /// Off mode is today: no hint reaches the ring, no `Sess` is exported.
@@ -1761,6 +1951,7 @@ fn restore_checks_destination_policy() {
         slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
         self_id: 1,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(16, 1000)),
         tcp_adopt_secs: 300,
         session_hints: true,
@@ -2348,6 +2539,7 @@ fn race_setup(p: &RaceParams) -> (Arc<Nat64>, Arc<Shadow>, std::thread::JoinHand
         slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
         self_id: 0,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(16, 1000)),
         tcp_adopt_secs: 300,
         session_hints: p.hints_on,
@@ -2590,6 +2782,7 @@ fn node_udp(extra: &[(&str, &str)], id: u16, rate: u32) -> Node {
         slices,
         self_id: id,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: dir.clone(),
         tcp_adopt_secs: 300,
         session_hints: true,
@@ -2907,6 +3100,7 @@ fn udp_restore_checks_destination_policy() {
         slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
         self_id: 1,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(16, 1000)),
         tcp_adopt_secs: 300,
         session_hints: true,

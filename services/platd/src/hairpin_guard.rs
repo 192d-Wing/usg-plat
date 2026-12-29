@@ -49,7 +49,7 @@ pub fn check(cfg: &Config, path: &Path) -> Result<(), String> {
              arriving outside translation.cluster_interfaces (run plat-tun-setup.sh, POAM-024)"
         )
     };
-    let text = read_bounded(path).map_err(|e| fail(format!("cannot read {}: {e}", path.display())))?;
+    let text = read_bounded(path).map_err(|e| fail(unreadable(path, &e)))?;
     let tun_name = format!("\"{}\"", cfg.dataplane.interface);
     let tun = format!("oifname {tun_name}");
     let mut guard_seen = false;
@@ -140,7 +140,18 @@ fn covered(c: &Ipv4Cidr, set: &[(u32, u32)]) -> bool {
     next > end
 }
 
-fn read_bounded(path: &Path) -> std::io::Result<String> {
+/// Why the snapshot cannot be read. platd runs unprivileged, so a directory
+/// it may not enter is the likely cause of "permission denied" (VM-1).
+pub(crate) fn unreadable(path: &Path, e: &std::io::Error) -> String {
+    let hint = if e.kind() == std::io::ErrorKind::PermissionDenied {
+        " (platd's account needs search permission on the directory and read permission on the file)"
+    } else {
+        ""
+    };
+    format!("cannot read {}: {e}{hint}", path.display())
+}
+
+pub(crate) fn read_bounded(path: &Path) -> std::io::Result<String> {
     #[cfg(feature = "tls")]
     let f = plat_tls::load::open_regular(path)?;
     #[cfg(not(feature = "tls"))]
@@ -192,6 +203,15 @@ mod tests {
     #[test]
     fn off_needs_nothing() {
         assert!(check(&cfg(false), Path::new("/nonexistent/plat.nft.expected")).is_ok());
+    }
+
+    /// VM-1: "permission denied" says what to change; other errors do not.
+    #[test]
+    fn unreadable_snapshot_names_the_missing_permission() {
+        let p = Path::new(SNAPSHOT);
+        let e = unreadable(p, &std::io::ErrorKind::PermissionDenied.into());
+        assert!(e.starts_with("cannot read /etc/nftables.d/plat.nft.expected: ") && e.contains("search permission"));
+        assert!(!unreadable(p, &std::io::ErrorKind::NotFound.into()).contains("search permission"));
     }
 
     #[test]

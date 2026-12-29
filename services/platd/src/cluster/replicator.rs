@@ -34,7 +34,31 @@
 //! overtook the `BibCreate` from another ring) is not a peer fault: the
 //! slice is marked gapped (un-hinted, resynced), never closed.
 //!
+//! Subscriber homes (POAM-017 (b)): `SnapshotEnd` goes to a peer only after
+//! every home announcement due to it is queued. Both use the peer's one FIFO
+//! data queue, so a backup that is in sync knows the homes of that primary.
+//! A member may also back up no slice of some live member and so get no
+//! snapshot from it; in steering mode `forward` it therefore asks every live
+//! member (`SyncStatus`, `in_sync = false`), and the member answers with its
+//! own `SyncStatus { in_sync: true }` behind its last home on the data queue
+//! ([`Homes`]). A member needs these answers before it reports itself ready
+//! for failback and before its first slice. A peer without this feature
+//! never answers, so the wait is bounded in total ([`HOMES_WAIT`],
+//! [`HOMES_WAIT_MAX`]), however often the view changes meanwhile.
+//!
 //! COMPLIANCE MAPPING:
+//! - NIST 800-53: CP-10, SC-24, AU-10 - in mode `forward` a member takes its
+//!   first slice, and reports itself ready for failback, only once the live
+//!   members confirmed their homes: a planned move creates no second home
+//!   for a subscriber whose home was confirmed. Every block is logged by the
+//!   one node that holds it, so attribution holds in the cases below too
+//!   POAM: POAM-017 (b) - a subscriber can still get a second home (counted
+//!   where this node sees it: `plat_cluster_dual_home_total`) when its first
+//!   packets reach two members before the first one's `SubHome` arrives,
+//!   when a `SubHome` is lost or the directory is full, after a wait that
+//!   ran out (`plat_cluster_homes_unconfirmed_total`), and next to a member
+//!   still on `drop`, `count` or an older version. Two homes are not merged:
+//!   they last until the subscriber is idle on one of the members
 //! - NIST 800-53: CP-10, AU-10 - replicated blocks and BIBs let the backup
 //!   keep every subscriber's mapping and attribution on takeover; session
 //!   hints keep its established TCP sessions
@@ -56,6 +80,7 @@ use std::time::{Duration, Instant};
 use plat_audit::{AuditSink, AuditText, ClusterMemberChange, Event, MemberState};
 use plat_cluster::{MemberId, Msg, RejectReason, SliceId, SliceMap, SnapRecord, View, WireBib, WireBlock};
 use plat_common::Ipv6Cidr;
+use plat_common::config::SteeringMode;
 use plat_nat64::{
     Detached, Directory, ExportCursor, Home, Nat64, ReplHub, ReplRecord, Shadow, ShadowError, SliceState,
 };
@@ -85,6 +110,20 @@ const ACK_TIMEOUT: Duration = Duration::from_secs(3);
 const RESYNC_REQ_INTERVAL: Duration = Duration::from_secs(1);
 /// Subscriber homes re-announced to one peer per pump (B-9).
 const HOMES_PER_PUMP: usize = 1024;
+/// Steering mode `forward`: a wait for the live members to confirm that this
+/// node has all their homes is given up after this long without a home from
+/// one that has not confirmed. A peer of an older version (or one that
+/// hangs) never confirms.
+pub const HOMES_WAIT: Duration = Duration::from_secs(5);
+/// The same wait in total, while homes keep arriving (a large table, or an
+/// older peer that announces its new subscribers).
+pub const HOMES_WAIT_MAX: Duration = Duration::from_secs(30);
+/// Home passes to one peer because records were lost (PERF-003), and those
+/// for its questions when members have epochs of their own (SEC-002): at
+/// most one per this interval each. Passes a waiter needs are not delayed.
+const HOMES_PASS_EVERY: Duration = Duration::from_secs(1);
+/// The question is repeated this often until answered.
+const HOMES_ASK_EVERY: Duration = Duration::from_millis(250);
 
 /// Process-wide monotonic milliseconds (shadow ages and adoption agree).
 pub fn mono_ms() -> u64 {
@@ -115,6 +154,92 @@ fn ack_overdue(since: &mut Option<Instant>, queued: bool, now: Instant) -> bool 
     }
 }
 
+/// Announcement of this node's homes to one peer, in passes over all
+/// subscriber shards. Passes are numbered; a request made during a pass is
+/// covered by the one after it and never restarts the running one, so a
+/// waiter is served after at most two passes however often homes are
+/// requested again (SC-5).
+#[derive(Debug, Default)]
+struct Homes {
+    /// Connection the state below belongs to ([`Net::link_gen`]; 0: none).
+    link: u64,
+    /// Next subscriber shard of the pass in progress.
+    cursor: Option<usize>,
+    /// Another pass is due after it.
+    again: bool,
+    /// Passes completed (every home queued).
+    done: u64,
+    /// The peer asked, in this view epoch, for a confirmation.
+    ask: Option<u64>,
+    /// Epoch of the pass started for the peer's question, and its number.
+    pass: Option<(u64, u64)>,
+    /// Epoch last answered.
+    answered: Option<u64>,
+    /// Epoch in which the peer confirmed that this node has all its homes.
+    confirmed: Option<u64>,
+    /// Last question sent to the peer.
+    asked_at: Option<Instant>,
+    /// Last pass started for a question of the peer.
+    pass_at: Option<Instant>,
+    /// Homes for the peer were lost and no pass requested since covers them.
+    lost: bool,
+    /// Last pass requested for lost homes.
+    lost_at: Option<Instant>,
+    /// Last home received from the peer.
+    heard: Option<Instant>,
+}
+
+impl Homes {
+    /// Asks for a pass that starts from now on; returns its number.
+    fn request(&mut self) -> u64 {
+        self.lost = false;
+        match self.cursor {
+            None => self.cursor = Some(0),
+            Some(0) => {}
+            Some(_) => self.again = true,
+        }
+        self.due()
+    }
+
+    /// Requests the pass that lost homes need, at most one per
+    /// [`HOMES_PASS_EVERY`] (SC-5): rings that keep overflowing do not make
+    /// this node announce its whole table back to back.
+    fn repair(&mut self, now: Instant) {
+        if self.lost && self.lost_at.is_none_or(|t| now.duration_since(t) >= HOMES_PASS_EVERY) {
+            self.lost_at = Some(now);
+            self.request();
+        }
+    }
+
+    /// The pass a waiter needs: the last one due, including the one that
+    /// lost homes still wait for, which is then requested at once.
+    fn needed(&mut self) -> u64 {
+        if self.lost { self.request() } else { self.due() }
+    }
+
+    /// Number of the last pass requested so far (`done` when none is due).
+    fn due(&self) -> u64 {
+        self.done + u64::from(self.cursor.is_some()) + u64::from(self.again)
+    }
+
+    /// The chunk at `cursor` is queued; `next` as from `State::local_homes`.
+    fn advance(&mut self, next: Option<usize>) {
+        self.cursor = next;
+        if next.is_none() {
+            self.done += 1;
+            if std::mem::take(&mut self.again) {
+                self.cursor = Some(0);
+            }
+        }
+    }
+
+    /// New or lost connection: what was queued may be lost and the peer may
+    /// have restarted. Everything is due again and nothing is confirmed.
+    fn reset(&mut self) {
+        *self = Self { link: self.link, cursor: Some(0), done: self.done, ..Self::default() };
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Phase {
     /// No target.
@@ -122,6 +247,9 @@ enum Phase {
     /// Snapshot due.
     Start,
     Snap(ExportCursor),
+    /// Every chunk sent; `SnapshotEnd` waits for this home pass
+    /// ([`Homes::due`]). Records go on being streamed.
+    Homes(u64),
     /// `SnapshotEnd{seq}` sent, waiting for its ack.
     AwaitEnd(u64),
     InSync,
@@ -143,6 +271,18 @@ struct Batch {
     slices: Vec<SliceId>,
     /// Directory records in `buf`.
     dir: u64,
+}
+
+/// Every slice `owners` gives to `me` is Active, or none is.
+pub(super) fn settled(nat: &Nat64, owners: &[(Option<MemberId>, Option<MemberId>)], me: MemberId) -> bool {
+    let (mut active, mut other) = (false, false);
+    for (s, _) in owners.iter().enumerate().filter(|(_, o)| o.0 == Some(me)) {
+        match nat.state().slice_state(s as SliceId) {
+            Some(SliceState::Active) => active = true,
+            _ => other = true,
+        }
+    }
+    !(active && other)
 }
 
 /// A data member as configured (for `cluster_member_state` records).
@@ -173,6 +313,22 @@ pub struct ReplStats {
     /// Primary side: UDP session hints queued to a peer
     /// (`plat_cluster_session_hints_total{proto="udp",result="sent"}`).
     pub udp_hints_sent: AtomicU64,
+    /// Waits for the homes of the live members that were given up
+    /// (`plat_cluster_homes_unconfirmed_total`), one per [`Wait`].
+    pub homes_unconfirmed: AtomicU64,
+    /// Homes received for a subscriber this node also serves: it has two
+    /// (`plat_cluster_dual_home_total`). Counted again at each announcement.
+    pub dual_home: AtomicU64,
+}
+
+/// One wait for the homes of the live members. It starts when a gate first
+/// blocks and ends when the gate's peers have confirmed or this node serves
+/// a slice. A view change neither ends nor restarts it (SEC-005).
+#[derive(Debug, Clone, Copy)]
+struct Wait {
+    since: Instant,
+    /// Ran out (counted once). Stays so until this node serves.
+    given_up: bool,
 }
 
 pub struct Replicator {
@@ -187,6 +343,17 @@ pub struct Replicator {
     /// (primary, backup) per slice in the adopted view.
     owners: Vec<(Option<MemberId>, Option<MemberId>)>,
     has_view: bool,
+    /// Epoch, live members and adoption time of the adopted view.
+    epoch: u64,
+    live: Vec<MemberId>,
+    view_at: Instant,
+    steering: SteeringMode,
+    auto_failover: bool,
+    homes_wait: Option<Wait>,
+    /// [`HOMES_WAIT`]; shorter in tests.
+    pub homes_limit: Duration,
+    /// [`HOMES_WAIT_MAX`]; shorter in tests.
+    pub homes_cap: Duration,
     /// Last sequence number sent per slice.
     seq: Vec<u64>,
     sync: Vec<SyncState>,
@@ -210,9 +377,14 @@ pub struct Replicator {
     snap_seq: Vec<u64>,
     /// Since when an ack has been awaited with the peer's queue empty.
     wait_since: Vec<Option<Instant>>,
-    /// Per peer: next subscriber shard of a pending home re-announcement
-    /// (B-9; `None`: nothing due).
-    homes_due: Vec<Option<usize>>,
+    /// Per peer (indexed by member id): home announcements (B-9).
+    peer_homes: Vec<Homes>,
+    /// Tests: home announcements stand still.
+    #[cfg(test)]
+    pub hold_homes: bool,
+    /// Tests: behave like a version without the home ordering and answers.
+    #[cfg(test)]
+    pub legacy: bool,
     homes: Vec<(u128, SliceId)>,
     homes_buf: Vec<u8>,
     /// Backup side: the shadow has a gap; last resync request sent.
@@ -244,6 +416,10 @@ pub struct ReplSettings {
     pub clients: Vec<Ipv6Cidr>,
     /// Every other data member.
     pub peers: Vec<PeerInfo>,
+    /// `cluster.steering.mode`.
+    pub steering: SteeringMode,
+    /// Automatic failover: members share view epochs (manual mode: not).
+    pub auto_failover: bool,
 }
 
 impl Replicator {
@@ -271,6 +447,14 @@ impl Replicator {
             data_members: s.data_members,
             owners: vec![(None, None); n],
             has_view: false,
+            epoch: 0,
+            live: Vec::new(),
+            view_at: Instant::now(),
+            steering: s.steering,
+            auto_failover: s.auto_failover,
+            homes_wait: None,
+            homes_limit: HOMES_WAIT,
+            homes_cap: HOMES_WAIT_MAX,
             seq: vec![0; n],
             sync: vec![SyncState { target: None, phase: Phase::Idle }; n],
             pending: vec![None; n],
@@ -285,7 +469,11 @@ impl Replicator {
             gap_last: vec![None; n],
             snap_seq: vec![0; n],
             wait_since: vec![None; n],
-            homes_due: vec![None; ids],
+            peer_homes: (0..ids).map(|_| Homes::default()).collect(),
+            #[cfg(test)]
+            hold_homes: false,
+            #[cfg(test)]
+            legacy: false,
             homes: Vec::new(),
             homes_buf: Vec::new(),
             gapped: vec![false; n],
@@ -304,9 +492,12 @@ impl Replicator {
     /// of slices this node neither owns nor backs up any more.
     pub fn set_view(&mut self, v: &View, weights: &[u32]) {
         self.has_view = true;
+        self.epoch = v.epoch;
+        self.live.clone_from(&v.live);
+        self.view_at = Instant::now();
         // A peer accepts a home only for a slice the sender owns in its
         // view: announce again under the new one.
-        self.announce_homes(None);
+        self.announce_homes();
         for (s, o) in self.owners.iter_mut().enumerate() {
             let next = v.owners(s as SliceId, weights).map_or((None, None), |(p, b)| (Some(p), b));
             let was_mine = o.0 == Some(self.me) || o.1 == Some(self.me);
@@ -330,55 +521,239 @@ impl Replicator {
         }
     }
 
-    /// Re-announces every local subscriber's home to `peer` (link up), or
-    /// to every data member (`None`: new view, slice acquired). The
+    /// Re-announces every local subscriber's home to every data member (new
+    /// view, slice acquired; a new link does it for one peer). The
     /// directory is otherwise learnt only from new subscribers, so a
     /// restarted member, or one that missed records, would have no entry
     /// for long-lived subscribers and give a mis-steered one a second home
     /// (B-9, POAM-029).
-    pub fn announce_homes(&mut self, peer: Option<MemberId>) {
-        for m in self.data_members.clone() {
-            if m != self.me
-                && peer.is_none_or(|p| p == m)
-                && let Some(d) = self.homes_due.get_mut(usize::from(m))
+    pub fn announce_homes(&mut self) {
+        for m in &self.data_members {
+            if *m != self.me
+                && let Some(h) = self.peer_homes.get_mut(usize::from(*m))
             {
-                *d = Some(0);
+                h.request();
             }
         }
     }
 
-    /// Sends the next chunk of every due re-announcement (bounded per
-    /// pump; a full peer queue retries the chunk later).
-    fn announce_step(&mut self) {
-        for i in 0..self.homes_due.len() {
-            let Some(Some(shard)) = self.homes_due.get(i).copied() else { continue };
-            let m = i as MemberId;
-            if !self.net.is_up(m) {
-                continue;
-            }
-            if self.net.data_bytes(m) >= self.snap_window {
-                continue;
-            }
-            let mut homes = std::mem::take(&mut self.homes);
-            homes.clear();
-            let next = self.nat.state().local_homes(shard, HOMES_PER_PUMP, &mut homes);
-            let mut buf = std::mem::take(&mut self.homes_buf);
-            buf.clear();
-            let mut frames = 0;
-            for &(sub, slice) in &homes {
-                if self.net.encode_into(&ReplRecord::SubHome { sub, slice }.to_msg(0), &mut buf) {
-                    frames += 1;
+    /// Starts over for every peer with a new connection. The link callbacks
+    /// can come after frames were queued on it, so they are not enough: a
+    /// `SnapshotEnd` could overtake homes lost with the old connection.
+    fn check_links(&mut self) {
+        for i in 0..self.data_members.len() {
+            let Some(&m) = self.data_members.get(i) else { continue };
+            let Some(link) = self.net.link_gen(m) else { continue };
+            if self.peer_homes.get(usize::from(m)).is_some_and(|h| h.link != link) {
+                self.link_down(m);
+                if let Some(h) = self.peer_homes.get_mut(usize::from(m)) {
+                    h.link = link;
                 }
             }
-            if self.net.send_batch(m, &mut buf, frames) {
-                if let Some(d) = self.homes_due.get_mut(i) {
-                    *d = next;
-                }
-            } else {
-                buf.clear();
+        }
+    }
+
+    /// Sends the next chunk of every due home pass (bounded per pump; a full
+    /// peer queue retries the chunk later) and the confirmations peers asked
+    /// for. Returns the homes sent.
+    fn announce_step(&mut self) -> usize {
+        #[cfg(test)]
+        if self.hold_homes {
+            return 0;
+        }
+        let mut sent = 0;
+        let now = Instant::now();
+        for i in 0..self.data_members.len() {
+            let Some(&m) = self.data_members.get(i) else { continue };
+            if m == self.me || !self.net.is_up(m) {
+                continue;
             }
-            self.homes = homes;
-            self.homes_buf = buf;
+            self.plan_answer(m, now);
+            if let Some(h) = self.peer_homes.get_mut(usize::from(m)) {
+                h.repair(now);
+            }
+            if let Some(shard) = self.peer_homes.get(usize::from(m)).and_then(|h| h.cursor)
+                && self.net.data_bytes(m) < self.snap_window
+            {
+                sent += self.announce_chunk(m, shard);
+            }
+            self.answer(m);
+        }
+        sent
+    }
+
+    fn announce_chunk(&mut self, m: MemberId, shard: usize) -> usize {
+        self.homes.clear();
+        let next = self.nat.state().local_homes(shard, HOMES_PER_PUMP, &mut self.homes);
+        self.homes_buf.clear();
+        let mut frames = 0;
+        for &(sub, slice) in &self.homes {
+            if self.net.encode_into(&ReplRecord::SubHome { sub, slice }.to_msg(0), &mut self.homes_buf) {
+                frames += 1;
+            }
+        }
+        if !self.net.send_batch(m, &mut self.homes_buf, frames) {
+            return 0;
+        }
+        if let Some(h) = self.peer_homes.get_mut(usize::from(m)) {
+            h.advance(next);
+        }
+        frames
+    }
+
+    /// Peer `m` asked whether it has all homes of this node: once both are
+    /// in the same view, a pass that starts from now on settles it (homes
+    /// sent earlier may have been refused under the peer's older view).
+    /// Members in manual mode have epochs of their own: the peer's is used,
+    /// and as nothing bounds how many it names, a question starts at most one
+    /// pass per [`HOMES_PASS_EVERY`] there (SC-5, SEC-002); it is kept until
+    /// then. With automatic failover it is one pass per view.
+    /// A serving node first finishes acquiring the slices it owns: their
+    /// subscribers are not announced before. A node that serves nothing
+    /// answers at once, or two starting nodes would wait for each other.
+    pub(super) fn plan_answer(&mut self, m: MemberId, now: Instant) {
+        if !self.has_view || !self.live.contains(&self.me) {
+            return;
+        }
+        #[cfg(test)]
+        if self.legacy {
+            return;
+        }
+        let (epoch, manual) = (self.epoch, !self.auto_failover);
+        let Some(h) = self.peer_homes.get_mut(usize::from(m)) else { return };
+        if let Some(e) = h.ask
+            && (e == epoch || manual)
+            && h.pass.is_none_or(|(p, _)| p != e)
+            && !(manual && h.pass_at.is_some_and(|t| now.duration_since(t) < HOMES_PASS_EVERY))
+            && settled(&self.nat, &self.owners, self.me)
+        {
+            let n = h.request();
+            h.pass = Some((e, n));
+            h.pass_at = Some(now);
+        }
+    }
+
+    /// Confirms to `m`, behind the last home on the data queue, that it has
+    /// them all.
+    fn answer(&mut self, m: MemberId) {
+        let Some(h) = self.peer_homes.get_mut(usize::from(m)) else { return };
+        let (Some(e), Some((p, n))) = (h.ask, h.pass) else { return };
+        if e != p || h.done < n {
+            return;
+        }
+        self.homes_buf.clear();
+        if self.net.encode_into(&Msg::SyncStatus { epoch: e, in_sync: true }, &mut self.homes_buf)
+            && self.net.send_batch(m, &mut self.homes_buf, 1)
+        {
+            h.ask = None;
+            h.answered = Some(e);
+        }
+    }
+
+    /// `SyncStatus` of data member `from` (connection thread, in order with
+    /// its homes): from a live member the confirmation that this node has
+    /// all its homes, otherwise a question ([`Replicator::plan_answer`]).
+    pub fn on_sync_status(&mut self, from: MemberId, epoch: u64, in_sync: bool) {
+        if from == self.me || !self.data_members.contains(&from) {
+            return;
+        }
+        let same = self.has_view && epoch == self.epoch;
+        let live = self.live.contains(&from);
+        let Some(h) = self.peer_homes.get_mut(usize::from(from)) else { return };
+        match (in_sync, same) {
+            (true, true) if live => h.confirmed = Some(epoch),
+            // A standby member repeats its status: answered once.
+            (true, true) if h.answered != Some(epoch) => h.ask = Some(epoch),
+            (true, _) => {}
+            (false, _) => h.ask = Some(epoch),
+        }
+    }
+
+    /// Steering mode `forward`, live member: asks every live member that has
+    /// not confirmed its homes in this view (a standby member's periodic
+    /// `SyncStatus` asks the same): for [`HOMES_WAIT`] after a new view, and
+    /// for as long as this node waits.
+    fn ask_homes(&mut self) {
+        let waiting = self.homes_wait.is_some_and(|w| !w.given_up);
+        if self.steering != SteeringMode::Forward
+            || !self.has_view
+            || !self.live.contains(&self.me)
+            || !(waiting || self.view_at.elapsed() < self.homes_limit)
+        {
+            return;
+        }
+        let now = Instant::now();
+        for &m in self.live.iter().filter(|m| **m != self.me) {
+            let Some(h) = self.peer_homes.get_mut(usize::from(m)) else { continue };
+            if h.confirmed == Some(self.epoch)
+                || h.asked_at.is_some_and(|t| now.duration_since(t) < HOMES_ASK_EVERY)
+                || !self.net.is_up(m)
+            {
+                continue;
+            }
+            if self.net.send(m, &Msg::SyncStatus { epoch: self.epoch, in_sync: false }) {
+                h.asked_at = Some(now);
+            }
+        }
+    }
+
+    /// Whether this node knows the homes of every live member: confirmed in
+    /// this view (`fresh`) or at least once on the current connection. Also
+    /// true once the [`Wait`] is given up: [`HOMES_WAIT`] without a home from
+    /// a member that has not confirmed, or [`HOMES_WAIT_MAX`] in total. Always
+    /// true outside steering mode `forward`.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: SC-24, AU-10 - the gate before this node may create
+    ///   subscribers; SC-5, CP-10 - bounded in total, over any number of
+    ///   views, so a silent peer cannot keep a slice out of service
+    pub fn homes_known(&mut self, fresh: bool) -> bool {
+        if self.steering != SteeringMode::Forward {
+            return true;
+        }
+        if !self.has_view {
+            return false;
+        }
+        if self.homes_wait.is_some_and(|w| w.given_up) {
+            return true;
+        }
+        // A member that has not confirmed, and the last home from any such.
+        let mut missing = None;
+        let mut heard = None;
+        for &m in self.live.iter().filter(|m| **m != self.me) {
+            let h = self.peer_homes.get(usize::from(m));
+            if h.is_none_or(|h| if fresh { h.confirmed != Some(self.epoch) } else { h.confirmed.is_none() }) {
+                missing = Some(m);
+                heard = heard.max(h.and_then(|h| h.heard));
+            }
+        }
+        let Some(m) = missing else {
+            self.homes_wait = None;
+            return true;
+        };
+        let now = Instant::now();
+        let w = self.homes_wait.get_or_insert(Wait { since: now, given_up: false });
+        let idle = now.duration_since(heard.map_or(w.since, |t| t.max(w.since)));
+        let total = now.duration_since(w.since);
+        if idle < self.homes_limit && total < self.homes_cap {
+            return false;
+        }
+        w.given_up = true;
+        self.stats.homes_unconfirmed.fetch_add(1, Ordering::Relaxed);
+        tracing::warn!(
+            peer = m,
+            "subscriber homes not confirmed after {total:?} ({idle:?} without one): going on without"
+        );
+        true
+    }
+
+    /// Ends the wait for homes once this node serves a slice.
+    fn end_wait(&mut self) {
+        let st = self.nat.state();
+        if self.homes_wait.is_some()
+            && (0..self.map.len()).any(|s| st.slice_state(s as SliceId) == Some(SliceState::Active))
+        {
+            self.homes_wait = None;
         }
     }
 
@@ -435,8 +810,11 @@ impl Replicator {
     /// One round of primary-side work. Returns the records and snapshot
     /// messages moved (0: idle).
     pub fn pump(&mut self) -> usize {
-        let moved = self.route_records();
-        self.announce_step();
+        self.check_links();
+        let mut moved = self.route_records();
+        self.end_wait();
+        self.ask_homes();
+        moved += self.announce_step();
         self.handle_dirty();
         let sent = self.maintain();
         self.member_sync_states();
@@ -453,6 +831,14 @@ impl Replicator {
         for r in &buf {
             match r.slice() {
                 None => {
+                    // The rings have no order between them: a `SubGone`
+                    // drained after the subscriber came back would delete
+                    // its new home at the peers (AU-10).
+                    if let ReplRecord::SubGone { sub } = r
+                        && self.nat.state().has_subscriber(*sub)
+                    {
+                        continue;
+                    }
                     for i in 0..self.data_members.len() {
                         let m = self.data_members[i];
                         if m != self.me && self.net.is_up(m) {
@@ -524,6 +910,12 @@ impl Replicator {
             if !sent {
                 b.buf.clear();
                 self.stats.dir_lost.fetch_add(b.dir, Ordering::Relaxed);
+                // Lost homes are announced again, as after a ring loss.
+                if b.dir > 0
+                    && let Some(h) = self.peer_homes.get_mut(i)
+                {
+                    h.lost = true;
+                }
             }
             for s in b.slices.drain(..) {
                 if let Some(f) = self.in_batch.get_mut(usize::from(s)) {
@@ -547,7 +939,9 @@ impl Replicator {
             // POAM: POAM-029 - a lost SubGone is not resent: the peer keeps
             // a stale home until the slice moves or the peer restarts.
             self.stats.dir_lost.fetch_add(1, Ordering::Relaxed);
-            self.announce_homes(None);
+            for h in &mut self.peer_homes {
+                h.lost = true;
+            }
         }
         for s in self.hub.take_dirty() {
             let Some(st) = self.sync.get(usize::from(s)).copied() else { continue };
@@ -605,6 +999,11 @@ impl Replicator {
                     }
                 }
                 Phase::Snap(cur) => self.snapshot_step(s, t, cur),
+                Phase::Homes(n) => {
+                    if self.homes_done(t) >= n && self.net.data_bytes(t) < self.snap_window {
+                        self.end_snapshot(s, t);
+                    }
+                }
                 Phase::InSync => {
                     self.topup(s, t);
                     if self.pending.get(i).is_some_and(Option::is_some) {
@@ -730,12 +1129,13 @@ impl Replicator {
             match next {
                 Some(n) => cur = n,
                 None => {
-                    let seq = self.next_seq(s);
-                    let hints = self.nat.state().session_hints();
-                    if self.net.send(t, &Msg::SnapshotEnd { slice: s, seq, hints }) {
-                        self.set_phase(s, Phase::AwaitEnd(seq));
+                    // The number is taken once: homes requested again later
+                    // do not hold the slice back any longer.
+                    let due = self.peer_homes.get_mut(usize::from(t)).map_or(0, Homes::needed);
+                    if self.homes_done(t) >= due {
+                        self.end_snapshot(s, t);
                     } else {
-                        self.set_phase(s, Phase::Start);
+                        self.set_phase(s, Phase::Homes(due));
                     }
                     return;
                 }
@@ -743,6 +1143,26 @@ impl Replicator {
         }
         if let Some(x) = self.sync.get_mut(usize::from(s)) {
             x.phase = Phase::Snap(cur);
+        }
+    }
+
+    /// Home passes completed for `t`.
+    fn homes_done(&self, t: MemberId) -> u64 {
+        #[cfg(test)]
+        if self.legacy {
+            return u64::MAX;
+        }
+        self.peer_homes.get(usize::from(t)).map_or(0, |h| h.done)
+    }
+
+    /// `SnapshotEnd`, once every home due to `t` is queued before it.
+    fn end_snapshot(&mut self, s: SliceId, t: MemberId) {
+        let seq = self.next_seq(s);
+        let hints = self.nat.state().session_hints();
+        if self.net.send(t, &Msg::SnapshotEnd { slice: s, seq, hints }) {
+            self.set_phase(s, Phase::AwaitEnd(seq));
+        } else {
+            self.set_phase(s, Phase::Start);
         }
     }
 
@@ -826,8 +1246,12 @@ impl Replicator {
         self.sync.get(usize::from(s)).filter(|x| x.phase == Phase::InSync).and_then(|x| x.target)
     }
 
-    /// A link went down: reset every slice that streamed to it.
+    /// A link went down (or was replaced): reset every slice that streamed
+    /// to it, and the home announcements.
     pub fn link_down(&mut self, peer: MemberId) {
+        if let Some(h) = self.peer_homes.get_mut(usize::from(peer)) {
+            h.reset();
+        }
         for i in 0..self.sync.len() {
             if self.sync.get(i).is_some_and(|x| x.target == Some(peer)) {
                 let s = i as SliceId;
@@ -948,6 +1372,16 @@ impl Replicator {
                     ));
                 }
                 self.dir.insert(sub, Home { node: from, slice });
+                if let Some(h) = self.peer_homes.get_mut(usize::from(from)) {
+                    h.heard = Some(Instant::now());
+                }
+                // RFC 4787 REQ-2, SI-4: also served here. Not while this
+                // node still walks the subscribers of a slice it handed to
+                // `from`: those are about to go.
+                let st = self.nat.state();
+                if st.has_subscriber(sub) && !st.slice_releasing(slice) {
+                    self.stats.dual_home.fetch_add(1, Ordering::Relaxed);
+                }
             }
             Msg::SubGone { sub } => {
                 if !self.sub_ok(sub) {
@@ -1074,6 +1508,32 @@ impl Replicator {
         self.has_view.then(|| self.slice_counts()[3] == 0)
     }
 
+    /// Slices whose snapshot is sent but not ended (tests).
+    #[cfg(test)]
+    pub fn waiting_for_homes(&self) -> usize {
+        self.sync.iter().filter(|x| matches!(x.phase, Phase::Homes(_))).count()
+    }
+
+    /// Home announcements to peer `m`: epoch asked, answered and confirmed,
+    /// passes completed (tests).
+    #[cfg(test)]
+    pub fn homes_state(&self, m: MemberId) -> (Option<u64>, Option<u64>, Option<u64>, u64) {
+        let h = &self.peer_homes[usize::from(m)];
+        (h.ask, h.answered, h.confirmed, h.done)
+    }
+
+    /// The engine (tests).
+    #[cfg(test)]
+    pub fn nat(&self) -> &Arc<Nat64> {
+        &self.nat
+    }
+
+    /// Epoch and number of the pass started for a question of `m` (tests).
+    #[cfg(test)]
+    pub fn homes_pass(&self, m: MemberId) -> Option<(u64, u64)> {
+        self.peer_homes[usize::from(m)].pass
+    }
+
     /// Snapshot records of `s` (tests).
     #[cfg(test)]
     pub fn shadow_counts(&self, s: SliceId) -> (usize, usize) {
@@ -1115,5 +1575,103 @@ mod ack_tests {
         assert!(!ack_overdue(&mut since, false, t0 + ACK_TIMEOUT * 2));
         assert!(!ack_overdue(&mut since, true, t0 + ACK_TIMEOUT * 3 - Duration::from_millis(1)));
         assert!(ack_overdue(&mut since, true, t0 + ACK_TIMEOUT * 3));
+    }
+}
+
+#[cfg(test)]
+mod homes_tests {
+    use super::*;
+
+    /// Runs `h` for `n` chunks of a table of 4 shards.
+    fn chunks(h: &mut Homes, n: usize) {
+        for _ in 0..n {
+            if let Some(c) = h.cursor {
+                h.advance((c + 1 < 4).then_some(c + 1));
+            }
+        }
+    }
+
+    #[test]
+    fn requests_during_a_pass_share_the_next_one() {
+        let mut h = Homes::default();
+        assert_eq!(h.due(), 0);
+        assert_eq!(h.request(), 1);
+        assert_eq!(h.request(), 1, "nothing sent yet: the same pass covers it");
+        chunks(&mut h, 2);
+        assert_eq!((h.request(), h.request()), (2, 2));
+        chunks(&mut h, 2);
+        assert_eq!((h.done, h.cursor), (1, Some(0)));
+        chunks(&mut h, 4);
+        assert_eq!((h.done, h.cursor, h.due()), (2, None, 2));
+    }
+
+    /// SC-5: a waiter is served after two passes although homes are
+    /// requested again at every chunk (rings that keep overflowing).
+    #[test]
+    fn a_waiter_is_served_under_constant_requests() {
+        let mut h = Homes::default();
+        h.request();
+        chunks(&mut h, 1);
+        let n = h.request();
+        for _ in 0..7 {
+            assert!(h.done < n);
+            h.request();
+            chunks(&mut h, 1);
+        }
+        assert!(h.done >= n);
+    }
+
+    /// PERF-003, SC-5: losses in every round cost one pass per second, and
+    /// the last one is always covered by a later pass.
+    #[test]
+    fn lost_homes_cost_one_pass_per_interval() {
+        let t0 = Instant::now();
+        let step = Duration::from_millis(10);
+        let mut h = Homes::default();
+        for i in 0..350u32 {
+            h.lost = true;
+            h.repair(t0 + step * i);
+            chunks(&mut h, 4);
+        }
+        assert_eq!((h.done, h.lost), (4, true), "3.5 s of losses");
+        h.repair(t0 + step * 399);
+        assert_eq!(h.cursor, None, "not yet");
+        h.repair(t0 + step * 400);
+        assert_eq!((h.cursor, h.lost), (Some(0), false));
+        chunks(&mut h, 4);
+        h.repair(t0 + step * 900);
+        assert_eq!((h.done, h.cursor), (5, None), "nothing lost, no pass");
+    }
+
+    /// Rule 5: `SnapshotEnd` must not overtake homes that were lost, so a
+    /// waiter does not wait for the interval; and any pass covers the loss.
+    #[test]
+    fn a_waiter_gets_lost_homes_at_once() {
+        let t0 = Instant::now();
+        let mut h = Homes { lost: true, ..Homes::default() };
+        h.repair(t0);
+        chunks(&mut h, 2);
+        h.lost = true;
+        h.repair(t0);
+        assert_eq!((h.due(), h.lost), (1, true), "the next one is held back");
+        assert_eq!((h.needed(), h.lost), (2, false));
+        assert_eq!(h.needed(), 2, "one pass for all of them");
+        chunks(&mut h, 6);
+        assert_eq!((h.done, h.cursor), (2, None));
+        h.lost = true;
+        h.request();
+        assert!(!h.lost, "a pass for another reason carries them");
+    }
+
+    #[test]
+    fn a_new_link_starts_over() {
+        let mut h = Homes { link: 3, ..Homes::default() };
+        h.request();
+        chunks(&mut h, 3);
+        h.request();
+        (h.ask, h.answered, h.confirmed, h.pass) = (Some(7), Some(7), Some(7), Some((7, 2)));
+        h.reset();
+        assert_eq!((h.link, h.cursor, h.again, h.done), (3, Some(0), false, 0));
+        assert_eq!((h.ask, h.answered, h.confirmed, h.pass), (None, None, None, None));
     }
 }

@@ -59,13 +59,13 @@ each item.
 | L16 | Crash and restart behaviour; start limit | CP-10, SC-24, AU-9 | POAM-009 | PASS (run 3) |
 | L17 | TUN back-pressure is counted, not a stall | SC-5, SI-4 | — | PARTIAL (run 2): kernel drops exported; `tx_queue_full` path unexercised |
 | L18 | `.deb` and `.rpm` install, upgrade and removal | CM-2, CM-6, AC-6, AU-9 | — | NOT RUN |
-| L19 | Cluster HA failover: node crash, VM loss, hook failure (F1, F2, F11) | CP-10, SC-5(2), AU-12, SC-24 | POAM-007, POAM-028 | PASS (three-VM run, round 6 build, 2026-10-29; `target/agent-workflow/cluster-ha/three-vm-report.md` (round 6)). F1 `kill -9`: takeover 3830 ms, TCP 200/200, 10 acquire(takeover) + 8 adopt, 0 attribution violations over 219k packets; F2 VM loss: takeover 3433 ms, TCP 200/200, 231k packets 0 violations; F11 hook failure/timeout PASS. Leader crash: 5 round-6 trials poll median 3748 ms, max 3950 ms (27 trials over rounds 2-6, max 4508 ms, all <= 5 s). Crash route cleanup (`deploy/tests/cluster/route-check.sh`): after `kill -9` the dead node withdraws its IPv4 slices and the IPv6 prefix, and a restarted standby announces nothing until it owns a slice **v0.5.1 re-run (2026-12-27, signed arm64 binary; section below):** F1 PASS with TCP hints (takeover 2909 ms) and with TCP + UDP hints (2574 ms, clean start), all 270 TCP flows alive in each and 50/50 UDP push flows with UDP hints, 0 attribution violations over 245,950 and 266,150 packets; leader crash within 5 s in 50 of 50 trials (max 3714 ms). F2 and F11 not re-run. |
+| L19 | Cluster HA failover: node crash, VM loss, hook failure (F1, F2, F11) | CP-10, SC-5(2), AU-12, SC-24 | POAM-007, POAM-028 | PASS (three-VM run, round 6 build, 2026-10-29; `target/agent-workflow/cluster-ha/three-vm-report.md` (round 6)). F1 `kill -9`: takeover 3830 ms, TCP 200/200, 10 acquire(takeover) + 8 adopt, 0 attribution violations over 219k packets; F2 VM loss: takeover 3433 ms, TCP 200/200, 231k packets 0 violations; F11 hook failure/timeout PASS. Leader crash: 5 round-6 trials poll median 3748 ms, max 3950 ms (27 trials over rounds 2-6, max 4508 ms, all <= 5 s). Crash route cleanup (`deploy/tests/cluster/route-check.sh`): after `kill -9` the dead node withdraws its IPv4 slices and the IPv6 prefix, and a restarted standby announces nothing until it owns a slice **v0.5.1 re-run (2026-12-27, signed arm64 binary; section below):** F1 PASS with TCP hints (takeover 2909 ms) and with TCP + UDP hints (2574 ms, clean start), all 270 TCP flows alive in each and 50/50 UDP push flows with UDP hints, 0 attribution violations over 245,950 and 266,150 packets; leader crash within 5 s in 50 of 50 trials (max 3714 ms). F2 and F11 not re-run. **`steering.mode = "forward"` (2026-12-28):** F1 PASS, takeover 2855 ms, all 270 TCP flows alive, 0 violations over 256,638 packets; final build: PASS, 2431 ms, all 270 alive, 0 violations over 261,010 packets. F15, one of three data members killed (`forward`): no subscriber lost flows in 8 runs; the first 4 FAIL because subscribers got a second IPv4 address (edge next hops not resolved), the 4 with them resolved PASS; `drop`: 5 of 16 cut off |
 | L20 | Cluster HA split brain: peer-link partition, isolation, witness down, clock step (F3, F4, F9, F10) | SC-24, CP-10, AU-10 | POAM-007 | PASS (three-VM run, round 6). F3 partition (one view, no dual-active slice, 176k packets 0 violations), F4 isolation (fenced 1959 ms, B active 1315 ms, 10 withdraw hooks, no packets from A after fence), F9 witness down after the F8 load (TCP 200/200, max gap 115 ms, no takeover without quorum), F10 clock step: all PASS |
-| L21 | Cluster HA rejoin, failback and growth (F5, F12) | CP-10, AU-12 | POAM-017(a), POAM-017(b), POAM-030 | **FAIL on v0.5.1** (flow survival; slice moves and attribution records PASS). October run, PARTIAL (three-VM run, round 6). F5: A in sync after 833 ms, failback 63.2 s after rejoin, 8 release(handover) records, no `missteered` drops on the standby before failback, UDP max gap 50 ms; but 1/200 TCP flows lost and one flow gapped 26.8 s: the planned handover drops TCP state on the new owner (316 `tcp_no_state` on A in the minute after failback; sessions not replicated, POAM-007(1)/POAM-028). F12 grow: B serves 6/16 after 64.5 s, 6 handed over (6 in flight is the documented deviation POAM-017(a)), TCP 184/200 (92 %) for the same reason **v0.5.1 re-run (2026-12-27; section below): FAIL.** F5 kept 175/200 (TCP hints) and 102/200 (TCP + UDP hints) TCP flows, F12 102/200 and 146/200: whole subscribers are cut off when the edge and the port-block owner disagree after a planned handover (POAM-017(b)). The flow figures of the October run are not reliable: its edge hashed per flow, not per source. |
+| L21 | Cluster HA rejoin, failback and growth (F5, F12) | CP-10, AU-12 | POAM-017(a), POAM-017(b), POAM-030 | **FAIL on v0.5.1** (flow survival; slice moves and attribution records PASS). October run, PARTIAL (three-VM run, round 6). F5: A in sync after 833 ms, failback 63.2 s after rejoin, 8 release(handover) records, no `missteered` drops on the standby before failback, UDP max gap 50 ms; but 1/200 TCP flows lost and one flow gapped 26.8 s: the planned handover drops TCP state on the new owner (316 `tcp_no_state` on A in the minute after failback; sessions not replicated, POAM-007(1)/POAM-028). F12 grow: B serves 6/16 after 64.5 s, 6 handed over (6 in flight is the documented deviation POAM-017(a)), TCP 184/200 (92 %) for the same reason **v0.5.1 re-run (2026-12-27; section below): FAIL.** F5 kept 175/200 (TCP hints) and 102/200 (TCP + UDP hints) TCP flows, F12 102/200 and 146/200: whole subscribers are cut off when the edge and the port-block owner disagree after a planned handover (POAM-017(b)). The flow figures of the October run are not reliable: its edge hashed per flow, not per source. **`steering.mode = "forward"` (opt-in, 2026-12-28, small tables; section "Steering mode `forward`"): no subscriber cut off.** First series: F5 3 of 4 PASS. Final build: F5 7 of 8 valid runs PASS, 1 FAIL (gap 1059 ms against 1000 ms, no flow lost; route hooks run one after another, POAM-017(a)). F12 0 of 2 PASS in each series, only because of 6 handovers in flight (limit 4, POAM-017(a)). The default `drop` is unchanged: FAIL stands |
 | L22 | Cluster HA identity and config digest: duplicate id, digest mismatch (F6, F7) | IA-3, CM-6, AC-3 | POAM-017(c), POAM-032 | PASS (three-VM run, round 6). F6 impostor refused `duplicate_id` (witness), serves no slice; F7 digest mismatch refused and audited, no replication, `service_start` digests differ |
-| L23 | Cluster HA replication back-pressure and mis-steer (F8, F13) | SC-5, SI-4, SC-7 | POAM-017(b), POAM-029 | PASS (three-VM run, round 6). F8: worker rate within noise (3596 vs 3533 pps), no replication loss, B in sync. F13 fresh /64 (2001:db8:100:336b::/64): mis-steer counted and dropped (13), no block on the non-home node, in steady state and after a platd restart of that node |
+| L23 | Cluster HA replication back-pressure and mis-steer (F8, F13) | SC-5, SI-4, SC-7 | POAM-017(b), POAM-029 | PASS (three-VM run, round 6). F8: worker rate within noise (3596 vs 3533 pps), no replication loss, B in sync. F13 fresh /64 (2001:db8:100:336b::/64): mis-steer counted and dropped (13), no block on the non-home node, in steady state and after a platd restart of that node. 2026-12-28: F13 PASS again with `drop`, and PASS with `forward` (10 of 10 pings answered through the wrong node, before and after a restart; again on the final build) |
 | L24 | Multiqueue TUN keeps every fragment of a datagram on one queue (Q2) | SC-5(2), SC-5 | POAM-035 | PASS (2026-10-29, performance review of `feat/protocol-completeness`): 0/64 IPv4 and 0/64 IPv6 datagrams split across 4 queues |
-| L25 | Pool-source guard rule and `cross_node_hairpin` start gate on real nftables | SC-7, SC-7(5), AC-4, CM-6 | POAM-024 | PASS (2026-10-29, kernel 6.8, nftables 1.0.9, three network namespaces): pool sources dropped from the external interface in both modes, accepted from the cluster interface only with the switch on; gate passes on real `nft list` output, refuses 4 broken snapshots |
+| L25 | Pool-source guard rule and `cross_node_hairpin` start gate on real nftables | SC-7, SC-7(5), AC-4, CM-6 | POAM-024 | PASS (2026-10-29, kernel 6.8, nftables 1.0.9, three network namespaces): pool sources dropped from the external interface in both modes, accepted from the cluster interface only with the switch on; gate passes on real `nft list` output, refuses 4 broken snapshots. **Start under the systemd unit FAILS on v0.5.1** when the service creates `/etc/nftables.d` itself (reproduced 2026-12-28); PASS with the fix after v0.5.1 (2026-12-29; section L25) |
 | L26 | XDP: privileges and sandbox (loader and `platd`) under the units (`plat-xdp.service`, `run-plat-bpf.mount`, `plat-xdp.tmpfiles.conf`, `platd.service.d/xdp.conf`) | AC-6, AC-6(1), AC-6(10), CM-7, SC-39, SC-5 | POAM-016, POAM-040 | PASS (2026-11-01, WU6, Ubuntu 24.04 aarch64, kernel 6.8.0-147, systemd 255; least-privilege load also on 6.6.13, 6.12.107, 7.2.14, refusal on 6.1): verify clean; exposure `plat-xdp` 1.6, `platd` with the drop-in 1.6 (1.5 without), `plat-fwguard` 2.1; loader CapEff/CapBnd/CapAmb `0000008000001000` (CAP_BPF + CAP_NET_ADMIN), uid 0 gid plat, NoNewPrivs 1, Seccomp 2; pins root:plat with the `MAPS` modes, mount root 2750 root:plat, `/run/plat` 0755 root, state 0644; `platd` (no capabilities, `ProtectProc=invisible`, `ProcSubset=pid`) opens the pins and reads `/proc/self/fd`; `MemoryMax` bounds map creation (8M: ENOMEM, 64M: attach). Not verified on x86_64 or bare metal |
 | L27 | XDP: end to end through the units, native and generic mode | SC-7, SC-10, SC-24, AU-12, SI-4 | POAM-016 | PARTIAL (2026-11-01, WU6, kernel 6.8.0-147, systemd 255, veth only, not real or virtio NICs): `e2e.sh run` with `E2E_UNITS=1` PASS native and generic: 150/150 echoes, 149/150 datagrams per direction on the fast path, 300 receiver checksums verified; `systemctl restart platd` and SIGKILL (`Restart=on-failure`) each re-run the loader (new program id, no `stale_maps`); stop detaches (no pins, no state file, no program). 2026-11-03 (verification run, kernel 6.8.0-147, veth, native and generic, by hand): the TUN-only capture comparison (45 frames per receiver byte-equal except the IPv4 ID and header checksum when DF = 0, pool port mapped) and `frag_needed_revalidate` (ICMPv6 Packet Too Big, MTU 1420, for a fast-path-only flow older than `udp_secs`) PASS, but `frag_needed_revalidate` is intermittent: 2 unexplained failures in 8 runs, cause unknown |
 | L28 | XDP: `plat-fwguard` stops a swapped program | SC-7, SC-24, SI-7 | POAM-016, POAM-037 | PASS (2026-11-01, WU6, kernel 6.8.0-147, systemd 255, veth): another program attached to an `[xdp]` interface through netlink is reported `xdp-program-swapped`, detached and forwarding turned off by `plat-fwguard.service` in its sandbox (CAP_NET_ADMIN only); a program on a foreign bpf_link cannot be detached (exit 1, forwarding stays off; POAM-037 residual, marker in `plat-fwguard.sh`) |
@@ -80,6 +80,7 @@ each item.
 | L36 | Live v0.4.1 install on stock images without curl/wget (L35 fix) | SI-7(15), CM-14, SR-11, CM-7 | POAM-044 (c) | PASS (2026-11-08, arm64 podman, live https://192d-wing.github.io/usg-plat-packages, upstream cosign v3.1.4): Debian 12 and Ubuntu 24.04 bootstrap pulls in curl and ca-certificates, `apt-get update` caches the v0.4.1 `SHA256SUMS`, `platd` 0.4.1-1 accepted by the gate; Rocky 9 and 10 `platd` 0.4.1-1 accepted. Not run: x86_64, systemd hosts, tamper cases (L07/L08 not repeated) |
 | L37 | Live v0.4.1 and v0.4.2 installs from the offline tarball (`file:` mirror, no network) | SI-7(15), CM-14, SR-11, CM-7 | POAM-044 (c) | PASS on arm64 containers (podman, `--network none`, tarball from the publish run, upstream cosign v3.1.4). dnf, v0.4.1 (2026-11-09): Rocky 9 and Rocky 10 12/12, substitute rpm with regenerated metadata refused. apt, v0.4.1: `apt-get install platd` and reinstall of `usg-plat-verify` refused (fail closed; apt passes `file:` debs in place), fixed in v0.4.2. apt, v0.4.2 (2026-11-10): Debian 12 14/14; Ubuntu 24.04 13/14, the one failure a harness check (`dpkg --verify` reports doc files the image's `path-exclude` never installed; output identical before and after the refusal); substitute `.deb` with regenerated metadata refused on both. dnf not repeated on v0.4.2. Not run: x86_64, systemd hosts |
 | L38 | Live v0.4.2 installs on clean VMs under systemd: published repository and offline tarball | SI-7(15), CM-14, SR-11, CM-7 | POAM-044 (c) | PASS (2026-11-10, two fresh Lima VMs, aarch64, systemd 252 as PID 1, upstream cosign v3.1.4): Debian 12 (kernel 6.1) repository 14/14, offline tarball 13/13; Rocky 9.8 (kernel 5.14) repository 13/13 valid checks, offline tarball 11/11 on the second run (the first lost `nftables` to the harness); substitute `platd` with regenerated metadata refused on both; post-install: `plat` user, `platd.service` loads and passes `systemd-analyze verify`, `check-config` exit 0. Not run: x86_64, service start, `unattended-upgrades` run; offline by removing the default route only |
+| L39 | Steering rules, start gate and start under the unit (`cluster.members.steer_prefix`) | SC-7, SC-7(5), AC-4, AC-6, CM-6 | POAM-017 (b), POAM-049 | PASS (2026-12-28, Ubuntu 24.04 arm64): `steer-case.sh` 25 of 25 on real nftables 1.0.9; `platd` starts in `forward` under the packaged unit with a new `/etc/nftables.d` and with one left at 0750. Not run: x86_64, real firewalld or ufw rules |
 
 On macOS and in CI the real resolver runs against an in-process fake DNS
 server on 127.0.0.1 (`crates/plat-tls/tests/dns_fake_server.rs`): answers,
@@ -529,8 +530,8 @@ limits are in POAM-007 (2). The new election was measured on v0.5.1, see
 below.
 
 Results: October 2026 (round 6, before session hints and the new election)
-in the summary table; v0.5.1 below. F2–F4, F6–F11 and F13 were not re-run on
-v0.5.1.
+in the summary table; v0.5.1 and `steering.mode = "forward"` below. F2–F4 and
+F6–F11 were not re-run since; F13 was, on the 2026-12-28 build.
 
 #### v0.5.1 run (2026-12-27)
 
@@ -663,6 +664,141 @@ repository.
 
 Result: **F1 and leader crash PASS; F5 and F12 FAIL.**
 
+#### Steering mode `forward` (2026-12-28, after v0.5.1)
+
+Scope: the same three arm64 VMs, two data members and a witness, 8
+subscribers, 270 TCP flows per case, small tables, edge and cluster network
+on the same overlay (F15: three data members, 16 subscribers, a fourth VM).
+It says nothing about large tables, x86_64, real NICs or a v0.5.1 peer.
+
+First series (2026-12-28):
+
+- Build: uncommitted tree of `feat/cluster-steer-forward`, `platd`
+  SHA-256 `1d25c175b235…`, **before** the fix for reopened TCP connections
+  (RFC_COMPLIANCE.md deviation 16) and the session-hint limit (POAM-028).
+  On the VM the tests of `plat-common`, `plat-nat64` and `platd` passed
+  (574 passed, 0 failed).
+- `ipv6_mtu = 1400` on an overlay of 1450; routes to the peers' steering
+  prefixes with a locked MTU of 1400.
+- "during": subscribers first seen while A was down. "before": first seen
+  with both nodes up.
+
+| Case | Hints | Runs | Result |
+|------|-------|------|--------|
+| `steer-check.sh during` | `tcp` 3, `tcp_udp` 3 | 6 | 6 PASS: 0 of 8 subscribers lost flows, new connections 2/2, one IPv4 address each, uploads complete; 1 to 5 subscribers per run needed forwarding |
+| `steer-check.sh before` | `tcp` 3, `tcp_udp` 3 | 6 | 6 PASS: 0 of 8 lost, 2/2 |
+| F1 crash takeover | `tcp` | 1 | PASS: 2855 ms, all 270 TCP flows alive; longest pause of an echo flow 6797 ms (not asserted) |
+| F5 rejoin and failback | `tcp` 2, `tcp_udp` 2 | 4 | **3 PASS, 1 FAIL** (`tcp`, gap 7125 ms against 1000 ms; below); gaps of the others 528 to 968 ms |
+| F12 growth | `tcp` 1, `tcp_udp` 1 | 2 | **2 FAIL**, only on 6 handovers in flight against 4 (POAM-017(a)); all flows alive |
+| F13 mis-steer, `forward` | `tcp` | 1 | PASS: 10 of 10 pings through the wrong node, before and after a restart |
+| F13 mis-steer, `drop` | `tcp` | 1 | PASS: counted and dropped, no block on the wrong node |
+
+- **Attribution:** 0 violations over 6,485,655 translated packets in these 21
+  runs. The two F13 runs captured none, so only their records were checked.
+- **The F5 failure** is one echo flow of 200. It had reopened the 5-tuple of a
+  connection closed 142 s earlier and inherited its 240 s timer, so its
+  mapping ended while it was in use. The defect is in v0.5.1 too, was
+  reproduced in an engine test and has nothing to do with steering: that flow
+  was not forwarded. The script counted the flow as alive (200/200) and
+  failed on the gap only; it now names flows that end silent.
+- **Negative control:** the build before the Packet Too Big fix
+  (`f2293ab54316…`), run once with `steer-check.sh during`, fails the upload
+  check for exactly the 3 subscribers that needed forwarding: uploads stall and the
+  Packet Too Big quotes a steering address.
+- The bed cannot show that a steered packet from a non-cluster interface is
+  refused, because edge and cluster network are the same; L39 shows it.
+
+**Final series (2026-12-28 to 29 local time, `final3`)**
+
+Build: `platd` SHA-256 `d4dfce6523bb…`, uncommitted tree of the same branch,
+**with** the fix for reopened connections and the session-hint limit. Tests of
+this tree: host 1085 passed, Linux aarch64 583 passed, 0 failed in both.
+
+| Case | Hints | Valid runs | Result |
+|------|-------|------------|--------|
+| F5 rejoin and failback | `tcp` | 3 | 3 PASS: longest flow gap 532, 522 and 525 ms (limit 1000) |
+| F5 rejoin and failback | `tcp_udp` | 5 | **4 PASS, 1 FAIL**: run 1 had a gap of 1059 ms, no flow lost; the others 533, 942, 945 and 945 ms. A sixth run is void (below) |
+| `steer-check.sh during` | `tcp` 1, `tcp_udp` 1 | 2 | 2 PASS: 0 of 8 subscribers lost flows, one IPv4 address each. One more `tcp_udp` run is void |
+| `steer-check.sh before` | `tcp` | 1 | PASS: 0 of 8 lost, one IPv4 address each |
+| F1 crash takeover | `tcp` | 1 | PASS: 2431 ms, all 270 TCP flows alive; longest pause of an echo flow 6791 ms (not asserted) |
+| F12 growth | `tcp` 1, `tcp_udp` 1 | 2 | **2 FAIL**, only on 6 handovers in flight against 4 (POAM-017(a)); all flows alive |
+| F13 mis-steer, `forward` | `tcp` | 1 | PASS: 10 of 10 pings, before and after a restart |
+
+- All 270 TCP flows were alive at the end of every valid F1, F5 and F12 run,
+  and no flow ended early. In these cases and the steering checks, forwarded
+  and received packet counts were equal wherever they were compared.
+- **Void runs:** `plat-linux` froze during F5 `tcp_udp` run 3 (0 of 200 flows
+  alive). The clock check marked that run and the next steering check
+  `INVALID`; the VM was restarted and the cases repeated.
+- **Attribution:** 0 violations over 6,034,252 packets in the 15 valid runs of
+  the table (F13 captured none).
+- **Route hooks run one after another.** In each valid F5 run A acquired 10
+  slices within about 10 ms, but the announce hooks run in sequence on
+  `plat-cluster-hook`, 93 to 297 ms each, so the last one ended 1.05 to 1.88 s
+  after the acquisition (3.81 s in one earlier run of the branch, not in this
+  series). Until the route of a slice moves, its return traffic goes to the
+  old owner. In the failed run the second hook, the last for a slice with
+  mappings, ended after 0.39 s and the last of all after 1.88 s. The delay is
+  the likely cause of the 1059 ms gap; the gap was not traced packet by
+  packet. `hooks.rs` is unchanged since v0.5.1, so this does not come from
+  `forward` (POAM-017(a)).
+- **The test understates it:** only the first 2 of the 10 moved slices held
+  mappings (first 6 in `tcp_udp` runs 4 to 6), never the last 4. A flow in a
+  later slice can pause longer than F5 shows.
+
+**F15: crash of one of three data members** (`f15-three-member-crash.sh`, same
+build, 16 subscribers)
+
+| Run | Mode, hints | Subscribers that lost flows | IPv4 addresses per subscriber | Result |
+|-----|-------------|-----------------------------|-------------------------------|--------|
+| 1 | `forward`, `tcp` | 0 of 16 | 9 with two | **FAIL** (address check) |
+| 2 | `forward`, `tcp` | 0 of 16 | 14 with two, 2 with three | **FAIL** (address check) |
+| 3 | `forward`, `tcp_udp` | 0 of 16 | 15 with two, 1 with three | **FAIL** (address check) |
+| 4, with capture | `forward`, `tcp` | 0 of 16 | 6 with two | **FAIL** (address check) |
+| 5, next hops resolved first, with capture | `forward`, `tcp` | 0 of 16 | one each | PASS |
+| 6 | `drop`, `tcp` | 10 of 16 (at least one flow each) | 12 with two | **FAIL**, inconclusive: the result of 6 subscribers is not explained by edge choice and owner |
+| 7, next hops resolved first | `forward`, `tcp` | 0 of 16 | one each | PASS |
+| 8, next hops resolved first | `forward`, `tcp_udp` | 0 of 16 | one each | PASS |
+| 9, next hops resolved first | `drop`, `tcp` | 5 of 16, new connections refused too | not asserted | PASS: every result follows from the edge's choice and the block's owner |
+
+- **Cause of the second addresses:** the edge's kernel spreads the flows of one
+  source over next hops whose link-layer address it has not resolved. In run 4
+  the SYNs of 6 subscribers went to two nodes in the first second, before the
+  crash, and exactly these 6 got two addresses: each node gave them a home. In
+  run 5 the script resolved the next hops first (it now always does, so a PASS
+  does not cover an edge that splits a subscriber at first contact) and all
+  16 subscribers reached one node each in that first second.
+- This is a real limit of `forward`, not only of the test: **an edge that splits
+  a subscriber over several nodes at first contact creates second homes**
+  (POAM-017(b), RFC_COMPLIANCE.md deviation 18). Operators should keep the next
+  hops of the edge resolved.
+- Run 6 had the same unresolved next hops, so it says nothing reliable about
+  `drop`. Run 9 does: with the default `drop`, the crash of one of three
+  members cut off 5 of 16 subscribers. With `forward`, runs 5, 7 and 8 cut off
+  none.
+- Pauses of the flows cluster at about 3, 6 and 13 s (the captures also show
+  the 20 idle flows, silent for 20 s on purpose). This fits a takeover of about
+  3 s and TCP doubling its retransmission wait. The `drop` runs and the
+  two-node crash F1 show the same clusters. Not asserted.
+- A tenth run (`forward`, `tcp`), with the check that all three next hops
+  answered, also passed: 0 of 16 lost, one address each, 8 forwarded.
+- 0 attribution violations over 2,438,980 packets in the 10 runs. Forwarded and
+  received counts differ by up to 427 packets in F15 (not explained).
+
+**Benches of the packet path** (`crates/plat-nat64/benches/nat64.rs`, base
+ee231b8 against this change, arm64 VM, one pinned CPU, 30 alternating rounds,
+busy host): the median of four existing benches differs by -4.5 % to +2.3 %
+(IPv4 to IPv6 UDP hit 50.8 to 48.5 ns, TCP both ways with hints 117.9 to
+113.7 ns, UDP both ways 123.8 to 126.7 ns, new flow 253.8 to 259.3 ns). In an
+earlier run of all benches, 9 rounds on a busier host, medians differed by up
+to 24 % either way; the same binary against itself differed by up to 14 %, so
+that run shows no more than the absence of a large regression. Not measured on
+bare metal or x86_64.
+
+Raw records: `target/cluster-ha-test/steer-forward/final/` (logs, captures,
+audit files; `neg/` for the negative control) and `.../final3/`, not in the
+repository.
+
 ### L24 — fragment steering on multiqueue TUN (POAM-035, Q2)
 
 - Fragment state is per worker (`crates/plat-nat64/src/frag.rs`). With a
@@ -703,8 +839,54 @@ run with sudo in a disposable VM as described in its `README.md`). The
 refusal message in that run was the misleading "accepts IPv4 before the
 pool-source guard"; it now reads "has no matching pool-source guard rule"
 (`hairpin_guard.rs::missing_guard_is_reported_as_missing_not_shadowed`).
-Not covered: `plat-fwguard` live-table sync and a start under the systemd
-unit.
+Not covered: `plat-fwguard` live-table sync.
+
+**Start under the systemd unit: FAIL on v0.5.1 (2026-12-28, one VM).** With
+`cross_node_hairpin = true`, `platd` cannot start when its own service has
+created `/etc/nftables.d`: `UMask=0027` makes the directory 0750 root:root,
+and the `plat` user cannot reach `plat.nft.expected`. Reproduced on
+`plat-linux` (arm64) with a binary built from tag v0.5.1 (not the published
+package) and the v0.5.1 unit:
+
+| Step | `/etc/nftables.d` | `platd` |
+|------|-------------------|---------|
+| Control: hairpin off, directory absent | created 0750 | active |
+| Hairpin on, directory absent | created 0750 | failed at every start until the start limit, `Permission denied` |
+| Workaround `chmod o+x /etc/nftables.d`, then start | 0751 | active |
+| Restart after the workaround | 0751 | active |
+| Control: hairpin on, directory existed as 0755 | 0755 | active |
+
+It fails closed: nothing is forwarded, but the feature cannot start. With the
+workaround the `plat` user can pass through the directory but not list it.
+Record: `target/cluster-ha-test/hairpin-v0.5.1/result.log`, not in the
+repository.
+
+**With the fix: PASS (2026-12-29, same VM, build `d4dfce6523bb`).** The fix is
+in `plat-tun-setup.sh`, after v0.5.1. With `cross_node_hairpin = true` under
+the real unit, `platd` was active with 0 restarts both with a directory created
+by the service and with an old one at 0750; the directory was 0751 root:root
+in both cases. Only the console output of this check exists, not a log in the
+run directory. It checks the start, not hairpin traffic.
+
+### L39 — steering rules, start gate and start under the unit (POAM-017 (b), POAM-049)
+
+- Rules and gate: `sudo bash deploy/tests/nftguard/steer-case.sh` in a
+  disposable VM. It loads the rules with the real `nft` and checks 3 route
+  warnings, 12 packet probes (including a steered packet from a non-cluster
+  interface, which must not reach the TUN) and 10 start-gate cases in `drop`
+  and `forward`, four altered snapshots among them.
+- Start under the unit: `platd.service` with `steering.mode = "forward"`,
+  once with `/etc/nftables.d` absent and once left at 0750 root:root. Pass:
+  `platd` is active and the directory is 0751.
+
+Result: **PASS** (2026-12-28, Ubuntu 24.04 arm64, nftables 1.0.9). The rules:
+25 of 25; an earlier run failed 4 gate cases because the script had created
+the HA state directory with the wrong mode, product code unchanged. The
+start: both cases active, directory `drwxr-x--x` (build `1d25c175b235`). On
+an earlier build of the branch the same start failed with `Permission
+denied`; that is the L25 defect above. Not covered: `ip6tables`, firewalld and
+ufw rules that drop conntrack-invalid packets (the warning was tested with
+recorded text only).
 
 ### L33 — OCSP name resolution under the unit (POAM-025 (a))
 

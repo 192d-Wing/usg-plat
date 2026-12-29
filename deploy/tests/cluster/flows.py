@@ -24,6 +24,14 @@ client:  from netns `cli`, through the translators to the server's NAT64 address
     be hinted
   Source addresses rotate over <sources> subscriber /64s (2001:db8:100:<n>::10),
   so subscribers spread over both nodes by the edge ECMP hash.
+upload:  from netns `cli`, for each of <sources> subscribers in turn (root):
+  - <upload-bytes> over TCP to port + 3 with full-size segments; the server
+    answers with the number of bytes it got
+  - one UDP datagram that makes a 1500-byte packet, repeated until the server
+    has answered with its size (the kernel fragments it to the path MTU)
+  - packets of exactly <probe-size> bytes regardless of the known path MTU;
+    the Packet Too Big messages received are recorded with their MTU and the
+    destination of the packet they quote, which must be the NAT64 address
 syslog:  UDP syslog sink appending each message's JSON payload to a file
   (the SIEM copy of the audit stream used by attrib-check.sh)
 
@@ -39,6 +47,10 @@ import struct
 import time
 
 PROBE_MS = 100
+# A flow without an answer for this many seconds at the end of a run is lost.
+END_SILENCE = 3.0
+IPV6_MTU_DISCOVER = 23
+IPV6_PMTUDISC_PROBE = 3
 
 
 def listener(sel, args, port, kind):
@@ -67,6 +79,13 @@ def server(args):
     up.setblocking(False)
     sel.register(up, selectors.EVENT_READ, "udp_push")
     upeers = {}
+    # Uploads: bytes received per TCP connection; answered at the end.
+    listener(sel, args, args.port + 3, "sink")
+    sunk = {}
+    ub = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    ub.bind((args.bind, args.port + 3))
+    ub.setblocking(False)
+    sel.register(ub, selectors.EVENT_READ, "udp_size")
     while True:
         t = time.monotonic()
         for peer, due in list(upeers.items()):
@@ -107,6 +126,35 @@ def server(args):
                     pushed.pop(c, None)
                     sel.unregister(c)
                     c.close()
+            elif key.data == "sink":
+                try:
+                    c, _ = key.fileobj.accept()
+                except OSError:
+                    continue
+                c.setblocking(False)
+                sunk[c] = 0
+                sel.register(c, selectors.EVENT_READ, "sunk")
+            elif key.data == "sunk":
+                c = key.fileobj
+                try:
+                    d = c.recv(65536)
+                    sunk[c] += len(d)
+                    if d:
+                        continue
+                    c.send(struct.pack("!Q", sunk[c]))
+                except BlockingIOError:
+                    continue
+                except OSError:
+                    pass
+                del sunk[c]
+                sel.unregister(c)
+                c.close()
+            elif key.data == "udp_size":
+                try:
+                    d, peer = ub.recvfrom(4096)
+                    ub.sendto(struct.pack("!I", len(d)), peer)
+                except OSError:
+                    pass
             elif key.data == "accept":
                 try:
                     c, _ = key.fileobj.accept()
@@ -142,8 +190,24 @@ def server(args):
                     pass
 
 
+def ended(f, t):
+    """Ends the accounting of flow f at time t: a flow is lost if it was
+    closed, never got its first push, or got no answer for the last
+    END_SILENCE seconds (its client sees no error when the mapping is gone)."""
+    silent = t - f["last"]
+    if silent > END_SILENCE or (f["kind"] != "echo" and not f["seen"]):
+        f["alive"] = False
+    if f["alive"]:
+        f["gap"] = max(f["gap"], silent)
+
+
 def src(i, n):
     return "2001:db8:100:%x::10" % (i % n + 1)
+
+
+def sub_id(i, n):
+    """Hex group of the subscriber /64 that src(i, n) is in."""
+    return "%x" % (i % n + 1)
 
 
 def client(args):
@@ -164,7 +228,7 @@ def client(args):
         if s.connect_ex((args.target, port)) not in (0, errno.EINPROGRESS):
             s.close()
             continue
-        pending[s] = (kind, i % args.sources + 1)
+        pending[s] = (kind, sub_id(i, args.sources))
         csel.register(s, selectors.EVENT_WRITE)
     deadline = now() + 5
     while pending and now() < deadline:
@@ -175,7 +239,8 @@ def client(args):
             if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
                 s.close()
                 continue
-            flows[s] = {"last": now(), "gap": 0.0, "alive": True, "kind": kind, "seen": False, "sub": sub}
+            flows[s] = {"last": now(), "gap": 0.0, "alive": True, "kind": kind, "seen": False, "sub": sub,
+                        "port": s.getsockname()[1]}
             sel.register(s, selectors.EVENT_READ, "tcp")
     for s in pending:
         s.close()
@@ -192,10 +257,13 @@ def client(args):
         u.bind((src(i, args.sources), 0))
         u.connect((args.target, args.port + 1))
         u.setblocking(False)
-        uflows[u] = {"last": 0.0, "gap": 0.0, "seen": False}
+        uflows[u] = {"last": 0.0, "gap": 0.0, "alive": True, "kind": "udp_push", "seen": False,
+                     "sub": sub_id(i, args.sources), "port": u.getsockname()[1]}
         sel.register(u, selectors.EVENT_READ, "udp_push")
     dns = {}
     dns_ok = dns_fail = 0
+    # Per subscriber: [answered, finished] one-shot UDP exchanges.
+    dns_sub = {}
     dns_idx = 0
 
     start = now()
@@ -246,19 +314,20 @@ def client(args):
                 q.connect((args.target, args.port))
                 q.setblocking(False)
                 q.send(b"dnsq")
-                dns[q] = t + 1.0
+                dns[q] = (t + 1.0, sub_id(dns_idx, args.sources))
                 sel.register(q, selectors.EVENT_READ, "dns")
             except OSError:
                 q.close()
                 dns_fail += 1
             dns_idx += 1
             next_dns = t + 1 / args.dns_qps
-        for q, dl in list(dns.items()):
+        for q, (dl, sub) in list(dns.items()):
             if t >= dl:
                 sel.unregister(q)
                 q.close()
                 del dns[q]
                 dns_fail += 1
+                dns_sub.setdefault(sub, [0, 0])[1] += 1
         if args.udp_pps and t >= next_udp:
             try:
                 us.send(struct.pack("!Q", seq))
@@ -304,10 +373,12 @@ def client(args):
                 continue
             if key.data == "dns":
                 sel.unregister(s)
-                dns.pop(s, None)
+                e = dns_sub.setdefault(dns.pop(s)[1], [0, 0])
+                e[1] += 1
                 try:
                     s.recv(64)
                     dns_ok += 1
+                    e[0] += 1
                 except OSError:
                     dns_fail += 1
                 s.close()
@@ -350,17 +421,16 @@ def client(args):
             f["last"] = t2
             f["seen"] = True
     t = now()
-    for f in flows.values():
-        if f["alive"]:
-            f["gap"] = max(f["gap"], t - f["last"])
-            # A flow that has not seen an echo (or a push) for 10 s, or a
-            # pushed flow that never received anything, is counted as dead.
-            if t - f["last"] > 10 or (f["kind"] != "echo" and not f["seen"]):
-                f["alive"] = False
-
-    for f in uflows.values():
-        f["gap"] = max(f["gap"], t - f["last"])
-        f["alive"] = f["seen"] and t - f["last"] <= 10
+    for f in list(flows.values()) + list(uflows.values()):
+        ended(f, t)
+    if args.udp_pps:
+        udp_gap = max(udp_gap, t - udp_last)
+    # Each lost flow, so that a report can name it.
+    lost = [
+        {"kind": f["kind"], "sub": f["sub"], "port": f["port"], "silent_ms": int((t - f["last"]) * 1000)}
+        for f in list(flows.values()) + list(uflows.values())
+        if not f["alive"]
+    ]
 
     def of(kind):
         return [f for f in flows.values() if f["kind"] == kind]
@@ -371,7 +441,7 @@ def client(args):
     # Per subscriber: [flows alive, flows established] over all TCP kinds.
     by_sub = {}
     for f in flows.values():
-        e = by_sub.setdefault(str(f["sub"]), [0, 0])
+        e = by_sub.setdefault(f["sub"], [0, 0])
         e[0] += f["alive"]
         e[1] += 1
 
@@ -398,8 +468,116 @@ def client(args):
         "udp_push_max_gap_ms": int(max((f["gap"] for f in uflows.values() if f["alive"]), default=0) * 1000),
         "dns_ok": dns_ok,
         "dns_fail": dns_fail,
+        "lost": lost,
         "tcp_by_subscriber": by_sub,
+        "dns_by_subscriber": dns_sub,
     }
+    with open(args.out + ".tmp", "w") as fh:
+        json.dump(out, fh)
+    os.replace(args.out + ".tmp", args.out)
+
+
+def quoted(msg):
+    """(MTU, destination of the quoted packet) of an ICMPv6 Packet Too Big."""
+    if len(msg) < 48 or msg[0] != 2 or msg[8] >> 4 != 6:
+        return None
+    return struct.unpack("!I", msg[4:8])[0], socket.inet_ntop(socket.AF_INET6, msg[32:48])
+
+
+def icmp_socket():
+    s = socket.socket(socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6)
+    s.setblocking(False)
+    return s
+
+
+def drain(raw, seen):
+    """Adds the Packet Too Big messages received to seen: "mtu dst" -> count."""
+    while raw is not None:
+        try:
+            q = quoted(raw.recv(2048))
+        except OSError:
+            return
+        if q:
+            k = "%d %s" % q
+            seen[k] = seen.get(k, 0) + 1
+
+
+def upload_tcp(args, addr):
+    s = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+    s.settimeout(args.upload_secs)
+    r = {"sent": args.upload_bytes, "got": 0}
+    t0 = time.monotonic()
+    try:
+        s.bind((addr, 0))
+        s.connect((args.target, args.port + 3))
+        r["mss_start"] = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+        s.sendall(b"u" * args.upload_bytes)
+        s.shutdown(socket.SHUT_WR)
+        # Python's timeout is per call: bounds the wait for the answer.
+        d = s.recv(8)
+        r["got"] = struct.unpack("!Q", d)[0] if len(d) == 8 else 0
+        r["mss_end"] = s.getsockopt(socket.IPPROTO_TCP, socket.TCP_MAXSEG)
+    except OSError as e:
+        r["error"] = str(e)
+    r["ms"] = int((time.monotonic() - t0) * 1000)
+    s.close()
+    return r
+
+
+def upload_udp(args, addr):
+    """Datagrams sent until a 1500-byte packet's worth was answered; 0: never."""
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    n = 0
+    try:
+        s.bind((addr, 0))
+        s.connect((args.target, args.port + 3))
+        s.settimeout(0.5)
+        for i in range(1, 11):
+            try:
+                s.send(b"u" * (1500 - 48))
+                if s.recv(64) == struct.pack("!I", 1500 - 48):
+                    n = i
+                    break
+            except OSError:
+                time.sleep(0.05)
+    except OSError:
+        pass
+    s.close()
+    return n
+
+
+def probe_size(args, addr, raw):
+    """Sends packets of <probe-size> bytes whatever path MTU is known."""
+    seen = {}
+    s = socket.socket(socket.AF_INET6, socket.SOCK_DGRAM)
+    s.setsockopt(socket.IPPROTO_IPV6, IPV6_MTU_DISCOVER, IPV6_PMTUDISC_PROBE)
+    s.bind((addr, 0))
+    s.connect((args.target, args.port + 3))
+    s.settimeout(0.3)
+    answered = 0
+    for _ in range(3):
+        try:
+            s.send(b"p" * (args.probe_size - 48))
+            answered += len(s.recv(64)) == 4
+        except OSError:
+            time.sleep(0.05)
+    s.close()
+    drain(raw, seen)
+    return {"answered": answered, "too_big": seen}
+
+
+def upload(args):
+    raw = icmp_socket()
+    out = {}
+    for i in range(args.sources):
+        addr = src(i, args.sources)
+        seen = {}
+        drain(raw, {})
+        r = {"tcp": upload_tcp(args, addr), "udp_1500": upload_udp(args, addr)}
+        drain(raw, seen)
+        r["too_big"] = seen
+        r["probe"] = probe_size(args, addr, raw)
+        out[sub_id(i, args.sources)] = r
     with open(args.out + ".tmp", "w") as fh:
         json.dump(out, fh)
     os.replace(args.out + ".tmp", args.out)
@@ -418,7 +596,7 @@ def syslog(args):
 
 def main():
     p = argparse.ArgumentParser()
-    p.add_argument("mode", choices=["server", "client", "syslog"])
+    p.add_argument("mode", choices=["server", "client", "upload", "syslog"])
     p.add_argument("--bind", default="0.0.0.0")
     p.add_argument("--port", type=int, default=5201)
     p.add_argument("--target", default="64:ff9b:1::cb00:710a")
@@ -433,9 +611,12 @@ def main():
     p.add_argument("--udp-push-flows", type=int, default=0)
     p.add_argument("--udp-warm-secs", type=float, default=3)
     p.add_argument("--dns-qps", type=float, default=0)
+    p.add_argument("--upload-bytes", type=int, default=262144)
+    p.add_argument("--upload-secs", type=float, default=10)
+    p.add_argument("--probe-size", type=int, default=1450)
     p.add_argument("--out", default="/run/plat-flows.json")
     a = p.parse_args()
-    {"server": server, "client": client, "syslog": syslog}[a.mode](a)
+    {"server": server, "client": client, "upload": upload, "syslog": syslog}[a.mode](a)
 
 
 if __name__ == "__main__":

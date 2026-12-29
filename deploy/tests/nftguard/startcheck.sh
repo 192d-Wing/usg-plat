@@ -15,5 +15,5 @@ grep -n 'guard' "$D/plat.nft.expected" || echo "(no guard line)"
 ip netns exec ng-plat unshare -m sh -c "mount --make-rprivate / && mount --bind \"\$1\" /etc/nftables.d && timeout 4 \"\$2\" run -c \"\$3\"" \
   sh "$D" "$SRC/target/release/platd" "$1" > "$W/out-$3.txt" 2>&1
 rc=$?
-grep -E 'FIPS status|cross_node_hairpin|ERROR|audit|worker|listening' "$W/out-$3.txt" | head -6 | cut -c1-400
+grep -E 'FIPS status|cross_node_hairpin|steer_prefix|ERROR|audit|worker|listening' "$W/out-$3.txt" | head -6 | cut -c1-400
 echo "[$3] rc=$rc (124 = still running when timeout killed it, i.e. gate passed)"

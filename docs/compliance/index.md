@@ -12,9 +12,11 @@ names a code location and a test. Source annotations use
 | [SIEM logging](SIEM_LOGGING.md) | Audit record schema, SIEM correlation fields, hash chain and retention |
 | [Cryptographic inventory](CRYPTO_INVENTORY.md) | CBOM summary, quantum classification, migration targets, crypto-agility and hybrid handshake cost ([`cbom.cdx.json`](cbom.cdx.json)) |
 | [POA&M](POAM.md) | Plan of Action and Milestones: open findings and known gaps |
-| [Linux verification](LINUX_VERIFICATION.md) | Linux-only checks (unit sandbox, forward policy, TUN) not yet run |
+| [Linux verification](LINUX_VERIFICATION.md) | Linux-only checks (unit sandbox, forward policy, TUN, cluster) with the result of each; run on arm64 VMs, some PARTIAL, FAIL or not run |
 
-!!! warning "Not yet verified on Linux"
+!!! warning "Limits of the Linux verification"
     Controls that depend on the systemd unit, the nftables forward policy or
-    the TUN backend stay unverified until the
-    [Linux verification checklist](LINUX_VERIFICATION.md) has been run.
+    the TUN backend were checked on Linux VMs (arm64), not on bare metal and
+    mostly not on x86_64. Some items are PARTIAL, FAIL or not run: see the
+    result of each item in the
+    [Linux verification checklist](LINUX_VERIFICATION.md).

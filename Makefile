@@ -76,9 +76,13 @@ VERIFY_PY := $(wildcard deploy/tests/verify/test_dnf_plugin.py)
 DEPLOY_SH := deploy/systemd/plat-tun-setup.sh deploy/systemd/plat-fwguard.sh deploy/tests/deploy-scripts-test.sh \
 	deploy/hooks/frr-announce.sh deploy/hooks/frr-withdraw.sh deploy/systemd/plat-v6-announce.sh deploy/tests/xdp/e2e.sh deploy/tests/resolver/l33-resolver.sh scripts/verify-release.sh deploy/tests/install-shellcheck.sh $(wildcard deploy/build/*.sh) $(wildcard deploy/tests/cluster/*.sh) \
 	$(VERIFY_SH)
+# Root-only nftables cases (Linux, run by hand). Bash, so not in DEPLOY_SH,
+# whose files must also parse with a POSIX sh; linted only.
+NFTGUARD_SH := $(wildcard deploy/tests/nftguard/*.sh)
 test-deploy:
 	for f in $(DEPLOY_SH); do sh -n $$f || exit 1; done
-	@$(SHELLCHECK) $(DEPLOY_SH)
+	for f in $(NFTGUARD_SH); do bash -n $$f || exit 1; done
+	@$(SHELLCHECK) $(DEPLOY_SH) $(NFTGUARD_SH)
 	sh deploy/tests/deploy-scripts-test.sh
 
 # Install-time signature gate (POAM-044 (c)): the usg-plat-verify .deb/.rpm.

@@ -550,6 +550,20 @@ impl State {
         self.adopt_run(a, &mut Budget::new(Some(deadline), ADOPT_STEP_MAX_ITEMS))
     }
 
+    /// [`State::adopt_step`] that ends after about `items` work items, so a
+    /// test can run traffic between single units (test support).
+    #[cfg(any(test, feature = "model"))]
+    pub fn adopt_step_items(&self, a: &mut Adoption, items: usize) -> Result<Step, AdoptError> {
+        self.adopt_run(a, &mut Budget::new(None, items))
+    }
+
+    /// [`State::adopt_abandon`] in units of about `items` work items (test
+    /// support).
+    #[cfg(any(test, feature = "model"))]
+    pub fn adopt_abandon_items(&self, a: &mut Adoption, items: usize) -> bool {
+        self.abandon_run(a, &mut Budget::new(None, items), None)
+    }
+
     /// Undoes an adoption that will not complete (lease lost, slice
     /// reassigned or handed back, shutdown), stepwise like
     /// [`State::adopt_step`]: removes the slice's imported BIBs, blocks and
@@ -1344,6 +1358,9 @@ impl State {
             // At least one subscriber per step; the clock is read
             // every `ADOPT_BATCH` items, as in the bibs phase.
             let n = (st.blocks_released - sub_released) as usize;
+            if n > 0 {
+                self.note_moved(s, *sub);
+            }
             b.spend(1 + n.saturating_mul(RELEASE_ITEM_COST));
             if b.out() {
                 cut = true;
@@ -1559,6 +1576,7 @@ mod tests {
             slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
             self_id: 1,
             steering: SteeringMode::Drop,
+            steer_prefixes: Vec::new(),
             directory: Arc::new(Directory::new(16, 1000)),
             tcp_adopt_secs: 300,
             session_hints: false,

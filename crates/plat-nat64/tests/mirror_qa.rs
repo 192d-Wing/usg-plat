@@ -43,6 +43,7 @@ fn cluster_fx(q: usize) -> Fx {
         slices,
         self_id: 0,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(16, 1000)),
         tcp_adopt_secs: 300,
         session_hints: false,

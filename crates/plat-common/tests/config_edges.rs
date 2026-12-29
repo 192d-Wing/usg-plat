@@ -337,11 +337,9 @@ fn ha_defaults_and_auto_failover() {
     assert!(ha_valid(3, "").cluster.auto_failover());
     ha_valid(3, "auto_failover = true");
     assert!(!ha_valid(3, "auto_failover = false").cluster.auto_failover());
-    // Steering can be relaxed to count explicitly; forward is phase 2.
+    // Steering can be relaxed to count explicitly (forward: see below).
     let s = format!("{}[cluster.steering]\nmode = \"count\"\n", ha_section(2, "", ""));
     assert_eq!(with(&[(NC, &s)]).unwrap().cluster.steering_mode(), SteeringMode::Count);
-    let s = format!("{}[cluster.steering]\nmode = \"forward\"\n", ha_section(2, "", ""));
-    assert!(matches!(with(&[(NC, &s)]), Err(ConfigError::Invalid(m)) if m.contains("forward")));
     let s = format!("{}[cluster.steering]\nmode = \"bogus\"\n", ha_section(2, "", ""));
     assert!(matches!(with(&[(NC, &s)]), Err(ConfigError::Parse(_))));
 }
@@ -521,12 +519,238 @@ fn member_list_rules() {
     valid(&[(NC, &w("100"))]);
     invalid(&[(NC, &w("0"))]);
     invalid(&[(NC, &w("101"))]);
-    // steer_addr only with forward mode (phase 2), so always rejected now.
-    invalid(&[(NC, &edit("id = 1\n", "id = 1\nsteer_addr = \"2001:db8::11\"\n"))]);
+    // The former steer_addr placeholder no longer exists.
+    let s = edit("id = 1\n", "id = 1\nsteer_addr = \"2001:db8::11\"\n");
+    assert!(matches!(with(&[(NC, &s)]), Err(ConfigError::Parse(_))));
     // A member list without HA still has to be consistent.
     let legacy = base.split("[cluster.ha]").next().unwrap().replace("partition = \"slices\"\n", "");
     valid(&[(NC, &legacy)]);
     invalid(&[(NC, &legacy.replacen("node_count = 3", "node_count = 2", 1))]);
+}
+
+// ---- Steering prefix and forward mode (POAM-017 (b)) ----
+
+const IFACES: (&str, &str) = ("# cluster_interfaces = [\"eth1\"]", "cluster_interfaces = [\"eth1\"]");
+
+/// `ha_section(members)` where member i has `prefixes[i]` (empty: none) and
+/// `steering.mode` is `mode` (empty: unset).
+fn steer_section(prefixes: &[&str], mode: &str) -> String {
+    let mut s = ha_section(prefixes.len(), "", "");
+    for (i, p) in prefixes.iter().enumerate().filter(|(_, p)| !p.is_empty()) {
+        s = s.replacen(&format!("id = {i}\n"), &format!("id = {i}\nsteer_prefix = \"{p}\"\n"), 1);
+    }
+    if !mode.is_empty() {
+        s.push_str(&format!("[cluster.steering]\nmode = \"{mode}\"\n"));
+    }
+    s
+}
+
+const P0: &str = "2001:db8:5e:1::/96";
+const P1: &str = "2001:db8:5e:2::/96";
+
+#[track_caller]
+fn invalid_because(edits: &[(&str, &str)], want: &str) {
+    match with(edits) {
+        Err(ConfigError::Invalid(m)) => assert!(m.contains(want), "want {want:?}: {m}"),
+        other => panic!("expected Invalid ({want}), got {other:?}"),
+    }
+}
+
+#[test]
+fn forward_mode_requirements() {
+    let full = steer_section(&[P0, P1], "forward");
+    let c = with(&[(NC, &full), IFACES]).unwrap();
+    assert_eq!(c.cluster.steering_mode(), SteeringMode::Forward);
+    assert_eq!(c.cluster.steer_prefix_of(0), Some(P0.parse().unwrap()));
+    assert_eq!(c.cluster.steer_prefix_of(1), Some(P1.parse().unwrap()));
+    assert_eq!(c.cluster.steer_prefix_of(2), None);
+    assert_eq!(c.cluster.steer_prefixes().map(|(id, _)| id).collect::<Vec<_>>(), [0, 1]);
+    // cluster_interfaces missing.
+    invalid_because(&[(NC, &full)], "requires translation.cluster_interfaces");
+    // A prefix missing on one member, or on all.
+    invalid_because(&[(NC, &steer_section(&[P0, ""], "forward")), IFACES], "id 1 has none");
+    invalid_because(&[(NC, &steer_section(&["", P1], "forward")), IFACES], "id 0 has none");
+    let hairpin = ("cross_node_hairpin = false", "cross_node_hairpin = true");
+    invalid_because(&[(NC, &steer_section(&["", ""], "forward")), IFACES, hairpin], "steer_prefix on every member");
+    // HA absent, or present and not enabled.
+    invalid_because(&[(NC, "node_count = 1\n[cluster.steering]\nmode = \"forward\"\n")], "requires [cluster.ha]");
+    invalid_because(&[(NC, &full.replace("enabled = true\n", "")), IFACES], "requires [cluster.ha]");
+    // Both users of cluster_interfaces together.
+    valid(&[(NC, &full), IFACES, hairpin]);
+}
+
+/// RFC-002: without strict pairing a subscriber's blocks can lie in two
+/// slices, which `forward` cannot keep on one mapping. Other modes take it.
+#[test]
+fn forward_mode_needs_paired_pooling() {
+    let unpaired = ("paired_pooling = true", "paired_pooling = false");
+    let s = steer_section(&[P0, P1], "forward");
+    invalid_because(&[(NC, &s), IFACES, unpaired], "requires nat64.paired_pooling = true");
+    for mode in ["", "drop", "count"] {
+        valid(&[(NC, &steer_section(&[P0, P1], mode)), IFACES, unpaired]);
+    }
+}
+
+/// SEC-003, RFC-006: a steering prefix is routed into the TUN of its member
+/// as a whole, so it must hold no address the cluster itself uses.
+#[test]
+fn steer_prefix_contains_no_cluster_address() {
+    const INSIDE: &str = "2001:db8:5e:2::9";
+    const OUTSIDE: &str = "2001:db8:5e:2:0:1:0:9";
+    let icmp = |a: &str| format!("icmp_source_v6 = \"{a}\"");
+    let icmp_off = "# icmp_source_v6 = \"2001:db8:ffff::1\"";
+    for mode in ["forward", "drop"] {
+        let base = steer_section(&[P0, P1], mode);
+        // Any member's address counts, not only that of the prefix's member.
+        for id in 0..2 {
+            let peer = |a: &str| {
+                let (head, tail) = base.split_once(&format!("id = {id}\n")).unwrap();
+                let (_, rest) = tail.split_once("peer_addr = \"").unwrap();
+                let (_, rest) = rest.split_once('"').unwrap();
+                let name = &tail[..tail.find("peer_addr").unwrap()];
+                format!("{head}id = {id}\n{name}peer_addr = \"[{a}]:7946\"{rest}")
+            };
+            invalid_because(&[(NC, &peer(INSIDE)), IFACES], "contains the peer_addr");
+            valid(&[(NC, &peer(OUTSIDE)), IFACES]);
+        }
+        let listen = |a: &str| {
+            let (head, tail) = base.split_once("listen = \"").unwrap();
+            format!("{head}listen = \"[{a}]:7946{}", &tail[tail.find('"').unwrap()..])
+        };
+        invalid_because(&[(NC, &listen(INSIDE)), IFACES], "contains cluster.ha.listen");
+        valid(&[(NC, &listen(OUTSIDE)), IFACES]);
+        let witness = |a: &str| {
+            let w = format!("enabled = true\nwitness = {{ addr = \"[{a}]:7947\", identity = \"dns:w.example\" }}\n");
+            base.replacen("enabled = true\n", &w, 1)
+        };
+        invalid_because(&[(NC, &witness(INSIDE)), IFACES], "contains cluster.ha.witness.addr");
+        valid(&[(NC, &witness(OUTSIDE)), IFACES]);
+        invalid_because(&[(NC, &base), IFACES, (icmp_off, &icmp(INSIDE))], "contains translation.icmp_source_v6");
+        valid(&[(NC, &base), IFACES, (icmp_off, &icmp(OUTSIDE))]);
+    }
+}
+
+/// Rolling upgrade: prefixes and interfaces come before the mode change, so
+/// they are valid with every other mode and may be incomplete.
+#[test]
+fn steer_prefix_is_valid_with_other_modes() {
+    for (mode, want) in [("", SteeringMode::Drop), ("drop", SteeringMode::Drop), ("count", SteeringMode::Count)] {
+        let s = steer_section(&[P0, P1], mode);
+        let c = with(&[(NC, &s), IFACES]).unwrap();
+        assert_eq!(c.cluster.steering_mode(), want);
+        assert_eq!(c.cluster.steer_prefixes().count(), 2, "{mode:?}: accepting does not depend on the mode");
+        valid(&[(NC, &s)]);
+        let c = with(&[(NC, &steer_section(&["", P1], mode)), IFACES]).unwrap();
+        assert_eq!((c.cluster.steer_prefix_of(0), c.cluster.steer_prefixes().count()), (None, 1));
+    }
+    // HA off: accepted, without effect.
+    let off = steer_section(&[P0, P1], "").replace("enabled = true\n", "");
+    let c = with(&[(NC, &off), IFACES]).unwrap();
+    assert_eq!((c.cluster.steer_prefix_of(0), c.cluster.steer_prefixes().count()), (None, 0));
+    // cluster_interfaces still needs one of its two users.
+    invalid_because(&[(NC, &steer_section(&["", ""], "")), IFACES], "only valid with");
+    invalid_because(&[IFACES], "only valid with");
+}
+
+#[test]
+fn steer_prefix_rules() {
+    let nat64 = "nat64_prefix = \"64:ff9b:1::/96\"";
+    let two = |p: &str| steer_section(&[P0, p], "forward");
+    for good in ["fd00:5e::/96", "2001:db8:5e:1:0:1::/96", "2001:db8:ff::/96", "2001:db8:200::/96"] {
+        valid(&[(NC, &two(good)), IFACES]);
+    }
+    for (bad, want) in [
+        ("2001:db8:5e:2::/64", "must be a /96"),
+        ("2001:db8:5e:2::/95", "must be a /96"),
+        ("2001:db8:5e:2::/97", "must be a /96"),
+        ("2001:db8:5e:2::/128", "must be a /96"),
+        ("2001:db8:5e:2:100::/96", "u-octet"),
+        ("2001:db8:5e:2:ff00::/96", "u-octet"),
+        ("::/96", "unicast"),
+        ("::ffff:0:0/96", "unicast"),
+        ("fe80::/96", "unicast"),
+        ("ff05::/96", "unicast"),
+        ("64:ff9b::/96", "Well-Known"),
+        ("64:ff9b:1::/96", "nat64_prefix"),
+        // First and last /96 (u-octet zero) of the /40 client prefix.
+        ("2001:db8:100::/96", "client_prefixes"),
+        ("2001:db8:1ff:ffff:ff:ffff::/96", "client_prefixes"),
+        (P0, "listed twice"),
+    ] {
+        // Checked in every mode, not only when forwarding.
+        for mode in ["forward", "drop"] {
+            invalid_because(&[(NC, &steer_section(&[P0, bad], mode)), IFACES], want);
+        }
+    }
+    // Inside a shorter NAT64 prefix.
+    let short = (nat64, "nat64_prefix = \"2001:db8:5e00::/40\"");
+    invalid_because(&[(NC, &two("2001:db8:5e01:2::/96")), IFACES, short], "nat64_prefix");
+    valid(&[(NC, &two("2001:db8:5f00:2::/96")), IFACES, short]);
+    // Any client prefix counts, also one longer than the steering prefix.
+    let clients = (
+        "client_prefixes = [\"2001:db8:100::/40\"]",
+        "client_prefixes = [\"2001:db8:100::/40\", \"2001:db8:5e:2::8/125\"]",
+    );
+    invalid_because(&[(NC, &two(P1)), IFACES, clients], "client_prefixes");
+    // Host bits and non-prefixes do not parse.
+    for bad in ["2001:db8:5e:2::1/96", "2001:db8:5e:2::", "192.0.2.0/24", ""] {
+        let s = ha_section(2, "", "").replacen("id = 1\n", &format!("id = 1\nsteer_prefix = \"{bad}\"\n"), 1);
+        assert!(matches!(with(&[(NC, &s)]), Err(ConfigError::Parse(_))), "{bad}");
+    }
+}
+
+/// QA: prefixes are compared by value over all members, and the interface
+/// list keeps its own rules when steering is its only user.
+#[test]
+fn steer_prefix_and_interface_edges() {
+    const P2: &str = "2001:db8:5e:3::/96";
+    let three = |a: &str, b: &str, c: &str| steer_section(&[a, b, c], "forward");
+    let good = three(P0, P1, P2);
+    valid(&[(NC, &good), IFACES]);
+    // Not neighbours in the list, another spelling.
+    for same in [P0, "2001:DB8:5E:1::/96", "2001:0db8:005e:0001:0:0:0:0/96"] {
+        invalid_because(&[(NC, &three(P0, P1, same)), IFACES], "listed twice");
+    }
+    invalid_because(&[(NC, &three(P0, P1, "")), IFACES], "id 2 has none");
+    let list = |v: String| ("# cluster_interfaces = [\"eth1\"]".to_string(), format!("cluster_interfaces = [{v}]"));
+    let many = |n: usize| (0..n).map(|i| format!("\"eth{i}\"")).collect::<Vec<_>>().join(", ");
+    let (from, to) = list(many(16));
+    valid(&[(NC, &good), (&from, &to)]);
+    for bad in [many(17), "\"\"".into(), "\"eth1; reboot\"".into(), "\"a-name-longer-than-15\"".into()] {
+        let (from, to) = list(bad);
+        assert!(matches!(with(&[(NC, &good), (&from, &to)]), Err(ConfigError::Invalid(_))), "{to}");
+    }
+    // An empty list is no interface.
+    let (from, to) = list(String::new());
+    invalid_because(&[(NC, &good), (&from, &to)], "requires translation.cluster_interfaces");
+}
+
+/// The commented cluster settings of the example, uncommented as an operator
+/// would (plus the second member HA needs), validate in every mode.
+#[test]
+fn example_steering_settings_validate_when_enabled() {
+    let (head, rest) = EXAMPLE.split_once("# partition = \"slices\"").unwrap();
+    let (cluster, tail) = rest.split_once("\n[translation]\n").unwrap();
+    let cluster: String = format!("# partition = \"slices\"{cluster}")
+        .lines()
+        .map(|l| match l.strip_prefix("# ") {
+            Some(u) if u.starts_with('[') || u.split_whitespace().nth(1) == Some("=") => format!("{u}\n"),
+            _ => format!("{l}\n"),
+        })
+        .collect();
+    let second = "[[cluster.members]]\nid = 1\nname = \"plat-02\"\npeer_addr = \"198.51.100.12:7946\"\n\
+                  identity = \"dns:plat-02.cluster.example\"\nsteer_prefix = \"2001:db8:5e:2::/96\"\n[cluster.ha]\n";
+    let head = head.replace("node_count = 1", "node_count = 2");
+    let cluster = cluster.replacen("[cluster.ha]\n", second, 1);
+    let tail = tail.replacen(IFACES.0, IFACES.1, 1);
+    assert!(cluster.contains("\nmode = \"drop\""));
+    for mode in ["count", "drop", "forward"] {
+        let cluster = cluster.replace("\nmode = \"drop\"", &format!("\nmode = \"{mode}\""));
+        let c = Config::from_toml(&format!("{head}{cluster}\n[translation]\n{tail}")).unwrap();
+        assert!(c.cluster.ha_enabled());
+        assert_eq!(c.cluster.steering_mode().as_str(), mode);
+        assert_eq!(c.cluster.steer_prefixes().count(), 2);
+    }
 }
 
 #[test]

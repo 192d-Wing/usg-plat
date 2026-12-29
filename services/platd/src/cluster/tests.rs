@@ -26,6 +26,8 @@ use super::control::{ClusterHandle, Command, cli_request};
 use super::witness::WitnessFile;
 use crate::test_pki::{Ca, TempDir};
 
+mod steer;
+
 const LEASE_MS: u64 = 1000;
 const PREFIX: u128 = 0x0064_ff9b_0001_0000_0000_0000_0000_0000;
 const SERVER: u32 = 0xcb00_7105; // 203.0.113.5
@@ -43,9 +45,23 @@ fn free_port_besides(l: &Layout) -> u16 {
 /// `n` distinct free ports. Every listener stays open until all are picked:
 /// the kernel may hand out a just-closed ephemeral port again, and a witness
 /// port equal to a member's peer port fails config validation.
+///
+/// No port is handed out twice in one process: cluster tests run in parallel,
+/// and a member that is down in one must not find its port taken by another.
 fn free_ports(n: usize) -> Vec<u16> {
-    let held: Vec<TcpListener> = (0..n).map(|_| TcpListener::bind("127.0.0.1:0").unwrap()).collect();
-    held.iter().map(|l| l.local_addr().unwrap().port()).collect()
+    static USED: Mutex<std::collections::BTreeSet<u16>> = Mutex::new(std::collections::BTreeSet::new());
+    let mut used = USED.lock();
+    let mut held: Vec<TcpListener> = Vec::new();
+    let mut ports = Vec::new();
+    while ports.len() < n {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let p = l.local_addr().unwrap().port();
+        if used.insert(p) {
+            ports.push(p);
+        }
+        held.push(l);
+    }
+    ports
 }
 
 /// A short private directory (the operator socket path must stay under
@@ -420,7 +436,7 @@ fn wait_protected(nodes: &[&Node]) {
 /// in order.
 #[test]
 fn join_replicate_takeover_rejoin_failback() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::timed_cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -573,7 +589,7 @@ fn join_replicate_takeover_rejoin_failback() {
 /// (1 of 3 voters): it fences and takes nothing over.
 #[test]
 fn minority_member_fences_without_witness() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -595,7 +611,7 @@ fn minority_member_fences_without_witness() {
 /// `digest_mismatch`. Both refusals are audited.
 #[test]
 fn duplicate_id_and_digest_mismatch_are_refused() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sb2, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("c"), ShortDir::new("w"));
@@ -655,7 +671,7 @@ fn operator_records(n: &Node) -> Vec<(plat_audit::OperatorCommandKind, bool, Opt
 #[test]
 fn manual_takeover_and_restore() {
     use plat_audit::OperatorCommandKind as K;
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, false);
     let (sa, sb) = (ShortDir::new("a"), ShortDir::new("b"));
@@ -730,7 +746,7 @@ fn manual_takeover_and_restore() {
 /// it (`protocol`). The takeover then adopts exactly the real state.
 #[test]
 fn non_owner_replication_is_refused() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(3, false);
     let dirs: Vec<ShortDir> = (0..3).map(|i| ShortDir::new(&format!("o{i}"))).collect();
@@ -832,7 +848,7 @@ fn non_owner_replication_is_refused() {
 /// before TLS, and the member's own link is unaffected.
 #[test]
 fn pending_handshakes_are_capped_per_source() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, false);
     let (sa, sb) = (ShortDir::new("a"), ShortDir::new("b"));
@@ -855,7 +871,7 @@ fn pending_handshakes_are_capped_per_source() {
 #[test]
 fn operator_command_waits_for_audit_room() {
     use std::sync::atomic::Ordering;
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, false);
     let (sa, sb) = (ShortDir::new("qa"), ShortDir::new("qb"));
@@ -885,7 +901,7 @@ fn operator_command_waits_for_audit_room() {
 #[test]
 fn regain_waits_for_audit_room() {
     use std::sync::atomic::Ordering;
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(3, false);
     let dirs: Vec<ShortDir> = (0..3).map(|i| ShortDir::new(&format!("r{i}"))).collect();
@@ -940,7 +956,7 @@ fn regain_waits_for_audit_room() {
 /// its slices move to their backups.
 #[test]
 fn three_members_survive_leader_loss() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(3, false);
     let dirs: Vec<ShortDir> = (0..3).map(|i| ShortDir::new(&format!("m{i}"))).collect();
@@ -991,7 +1007,7 @@ fn witness_requires_audit() {
 #[test]
 fn orderly_stop_releases_every_audit_sink() {
     use std::sync::atomic::{AtomicBool, Ordering};
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::timed_cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -1035,7 +1051,7 @@ fn orderly_stop_releases_every_audit_sink() {
 /// connection stays up.
 #[test]
 fn impostor_of_a_live_member_is_a_duplicate_id() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sx, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("x"), ShortDir::new("w"));
@@ -1065,7 +1081,7 @@ fn impostor_of_a_live_member_is_a_duplicate_id() {
 /// afterwards every slice is protected and both pools have free blocks.
 #[test]
 fn backup_gap_and_restart_mid_snapshot_resync() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -1090,10 +1106,15 @@ fn backup_gap_and_restart_mid_snapshot_resync() {
     let s = (0..16u16).find(|s| repl_a.lock().owners(*s) == (Some(0), Some(1))).unwrap();
     let resyncs = repl_a.lock().stats.resync_total.load(std::sync::atomic::Ordering::Relaxed);
     // Gaps may already have been counted while the cluster formed (a
-    // snapshot racing live records); only the injected one is asserted.
-    let gaps = repl_b.lock().stats.rx_gaps.load(std::sync::atomic::Ordering::Relaxed);
-    repl_b.lock().on_data(0, Msg::BibDelete { slice: s, seq: u64::MAX / 2, proto: 17, v4: 0, port4: 1 }).unwrap();
-    assert_eq!(repl_b.lock().stats.rx_gaps.load(std::sync::atomic::Ordering::Relaxed), gaps + 1);
+    // snapshot racing live records); only the injected one is asserted. One
+    // guard for all three steps: the injected number leaves every live record
+    // of A's that follows it out of sequence, and each counts as a gap too.
+    {
+        let mut b = repl_b.lock();
+        let gaps = b.stats.rx_gaps.load(std::sync::atomic::Ordering::Relaxed);
+        b.on_data(0, Msg::BibDelete { slice: s, seq: u64::MAX / 2, proto: 17, v4: 0, port4: 1 }).unwrap();
+        assert_eq!(b.stats.rx_gaps.load(std::sync::atomic::Ordering::Relaxed), gaps + 1);
+    }
     wait("A resyncs on B's request", Duration::from_secs(5), || {
         repl_a.lock().stats.resync_total.load(std::sync::atomic::Ordering::Relaxed) > resyncs
     });
@@ -1125,7 +1146,7 @@ fn backup_gap_and_restart_mid_snapshot_resync() {
 #[test]
 fn restarted_member_relearns_homes_and_refuses_missteered() {
     use plat_common::{Counter, DropReason};
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -1445,7 +1466,7 @@ fn heartbeat_gap_during_large_adoption() {
     const GAP_BUDGET: Duration = Duration::from_millis(150);
     let subs = env_usize("PLAT_HB_GAP_SUBS", 2000);
     let ports = env_usize("PLAT_HB_GAP_PORTS", 16).clamp(1, 256);
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::timed_cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -1604,7 +1625,7 @@ fn heartbeat_gap_during_large_release() {
     const GAP_BUDGET: Duration = Duration::from_millis(150);
     let subs = env_usize("PLAT_HB_GAP_SUBS", 2000);
     let ports = env_usize("PLAT_HB_GAP_PORTS", 16).clamp(1, 256);
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::timed_cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -1847,7 +1868,7 @@ impl Stuck {
 /// counted `shutdown`.
 #[test]
 fn adoption_abandoned_on_shutdown() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = stuck_adoption(true);
     s.check_nothing_served_or_logged("adopting");
     let sh = s.b.h().shared.clone();
@@ -1878,7 +1899,7 @@ fn adoption_abandoned_on_shutdown() {
 /// `regain_after_lease_lost_abandon_readopts_in_full` (plat-nat64).
 #[test]
 fn adoption_abandoned_on_lease_lost() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = stuck_adoption(true);
     s.w.take().unwrap().kill();
     let sh = s.b.h().shared.clone();
@@ -1927,7 +1948,7 @@ fn adoption_abandoned_on_lease_lost() {
 /// imports only).
 #[test]
 fn own_slices_regain_while_a_takeover_is_stuck() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = stuck_adoption(true);
     let st = s.b.nat.state();
     let own: Vec<SliceId> =
@@ -1954,7 +1975,7 @@ fn own_slices_regain_while_a_takeover_is_stuck() {
 /// `handover`), never serves it, and releases none of its unlogged blocks.
 #[test]
 fn adoption_abandoned_on_view_change_reassign() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = stuck_adoption(false);
     let sh = s.b.h().shared.clone();
     s.a = Node::start(member_cfg(
@@ -2092,7 +2113,12 @@ fn releasing_fixture(subs: usize) -> Releasing {
             assert!(t.elapsed() < Duration::from_secs(10), "no block for subscriber {i}");
             std::thread::sleep(Duration::from_millis(1));
         };
-        assert!(nodes[li].send(client, 40001).is_some());
+        // The queue holds 256 records: this one, too, can find it full while
+        // the collector lags.
+        while nodes[li].send(client, 40001).is_none() {
+            assert!(t.elapsed() < Duration::from_secs(10), "no second flow for subscriber {i}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
         let lo = 1024 + (m.1 - 1024) / 256 * 256;
         blocks.entry(map.slice_of(m.0).unwrap()).or_default().push((m.0, lo));
     }
@@ -2151,7 +2177,7 @@ impl Releasing {
 /// lost (reported by the logger as `audit_queue_overflow`).
 #[test]
 fn shutdown_completes_release_in_progress() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::timed_cluster_test();
     let mut s = releasing_fixture(400);
     let rel = s.releasing();
     let st = s.leader.nat.state();
@@ -2185,7 +2211,7 @@ fn shutdown_completes_release_in_progress() {
 /// slice gets its one release record and nothing is lost.
 #[test]
 fn shutdown_waits_for_audit_room_within_budget() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = releasing_fixture(400);
     let rel = s.releasing();
     let st = s.leader.nat.state();
@@ -2221,7 +2247,7 @@ fn shutdown_waits_for_audit_room_within_budget() {
 /// and it is then adopted and served.
 #[test]
 fn regain_mid_release_waits_then_adopts() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = releasing_fixture(400);
     let rel = s.releasing();
     let st = s.leader.nat.state();
@@ -2278,7 +2304,7 @@ fn regain_mid_release_waits_then_adopts() {
 /// block, and the lease loss neither drops nor restarts them.
 #[test]
 fn lease_lost_during_release_keeps_going() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let mut s = releasing_fixture(400);
     let rel = s.releasing();
     let st = s.leader.nat.state();
@@ -2318,7 +2344,7 @@ fn live(n: &[Option<Node>]) -> Vec<&Node> {
 #[test]
 fn release_and_adoption_interleave() {
     use std::sync::atomic::Ordering;
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(3, false);
     let dirs = [ShortDir::new("ia"), ShortDir::new("ib"), ShortDir::new("ic")];
@@ -2459,7 +2485,7 @@ fn raw_hello(pki: &Pki, port: u16, version: u16) -> Vec<Msg> {
 /// and never comes up.
 #[test]
 fn qa_hello_with_other_protocol_version_is_refused() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     assert_eq!(plat_cluster::PROTO_VERSION, 2);
     let pki = Pki::new();
     let l = Layout::new(2, false);
@@ -2499,7 +2525,7 @@ fn qa_hello_with_other_protocol_version_is_refused() {
 /// B's slices is in sync and hinted; A's slices are never strict on B.
 #[test]
 fn qa_snapshot_end_hints_flag_follows_primary_config() {
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -2535,7 +2561,7 @@ fn qa_snapshot_end_hints_flag_follows_primary_config() {
 #[test]
 fn udp_hint_keeps_inbound_first_across_takeover() {
     use plat_common::config::{Filtering, SessionHints};
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));
@@ -2588,7 +2614,7 @@ fn udp_hint_keeps_inbound_first_across_takeover() {
 #[test]
 fn qa_udp_hint_keeps_inbound_first_across_planned_failback() {
     use plat_common::config::{Filtering, SessionHints};
-    let _serial = crate::test_pki::FIPS_HOOK.lock();
+    let _serial = crate::test_pki::cluster_test();
     let pki = Pki::new();
     let l = Layout::new(2, true);
     let (sa, sb, sw) = (ShortDir::new("a"), ShortDir::new("b"), ShortDir::new("w"));

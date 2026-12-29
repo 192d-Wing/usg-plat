@@ -12,9 +12,48 @@ use rcgen::{
 };
 use rustls_pki_types::CertificateDer;
 
-/// Serializes tests that depend on the FIPS state (the
-/// `plat_tls::fips::force_inactive_for_tests` hook is process-global).
-pub static FIPS_HOOK: parking_lot::Mutex<()> = parking_lot::Mutex::new(());
+/// The FIPS state is process-global: a test that changes it
+/// (`plat_tls::fips::force_inactive_for_tests`) holds this for writing, a
+/// test that depends on it for reading. A cluster test with a time bound
+/// also holds it for writing, to run alone.
+pub static FIPS_HOOK: parking_lot::RwLock<()> = parking_lot::RwLock::new(());
+
+/// Cluster tests running now. Each has up to four members with threads of
+/// their own and leases of 1 s.
+static CLUSTER_TESTS: (parking_lot::Mutex<usize>, parking_lot::Condvar) =
+    (parking_lot::Mutex::new(0), parking_lot::Condvar::new());
+
+/// Held by a cluster test: the FIPS state does not change, and at most one
+/// cluster test per two CPUs runs, four at most.
+pub struct ClusterTest {
+    _fips: parking_lot::RwLockReadGuard<'static, ()>,
+}
+
+pub fn cluster_test() -> ClusterTest {
+    let max = (std::thread::available_parallelism().map_or(1, std::num::NonZero::get) / 2).clamp(1, 4);
+    let (count, freed) = &CLUSTER_TESTS;
+    let mut n = count.lock();
+    while *n >= max {
+        freed.wait(&mut n);
+    }
+    *n += 1;
+    drop(n);
+    ClusterTest { _fips: FIPS_HOOK.read() }
+}
+
+/// Instead of `cluster_test` for a test that asserts an upper bound on a
+/// measured time: no other cluster test runs beside it. Tests that do not use
+/// these locks still can.
+pub fn timed_cluster_test() -> parking_lot::RwLockWriteGuard<'static, ()> {
+    FIPS_HOOK.write()
+}
+
+impl Drop for ClusterTest {
+    fn drop(&mut self) {
+        *CLUSTER_TESTS.0.lock() -= 1;
+        CLUSTER_TESTS.1.notify_one();
+    }
+}
 
 static SERIAL: AtomicU64 = AtomicU64::new(0x9000);
 
