@@ -178,6 +178,18 @@ Deployment notes:
   restores the policy, and a missing `plat.nft` cannot break the host
   ruleset. A snapshot of the loaded table is kept in
   `/etc/nftables.d/plat.nft.expected`.
+- With `translation.cross_node_hairpin = true` or a `steer_prefix` for this
+  node, platd reads that snapshot before it starts, as the `plat` user, and
+  refuses to start if it cannot. Only in that case, and only if `plat` cannot
+  read it, the setup script gives others search permission on
+  `/etc/nftables.d` (`chmod o+x`, normally 0750 to 0751). **This also changes
+  a directory you had locked, for example 0700.** Local users can then read
+  world-readable files there whose names they know, which includes the policy
+  with your client and pool prefixes; they cannot list the directory. To
+  avoid it, give `plat` access by group or ACL first. The script takes the
+  change back if it does not help. Releases up to v0.5.1 do not do this:
+  there platd does not start with `cross_node_hairpin = true` when the service
+  created the directory itself; run `chmod o+x /etc/nftables.d` once.
 - `plat-fwguard` compares the live `table inet plat` with that snapshot
   (counters ignored; without a snapshot it requires a default-drop forward
   chain) and, if it is missing or different while forwarding is on, turns
@@ -368,7 +380,10 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   (`duplicate_id`: a second connection for a live id, a peer claiming the
   receiver's own id, or a claim of a connected member's id with another
   member's certificate or from another address; `/healthz` reports degraded
-  for 60 s on the node that refused it).
+  for 60 s on the node that refused it). The digest does not cover
+  `translation.nat64_prefix`, `cluster.steering.mode` and the members'
+  `steer_prefix`, so a difference there is not refused: keep them equal
+  yourself (the mode may differ during a planned change).
 - **Cross-node hairpin**: a subscriber reaching another subscriber's
   mapping in a slice owned by another node arrives from the wire with a pool
   source. That is refused by default (`src_not_allowed`), because an
@@ -454,6 +469,7 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   subscriber's blocks, while a peer has announced it, counts new traffic
   for it as `plat_cluster_steer_missteered_total` and, with
   `steering.mode = "drop"`, drops it as `missteered` without allocating.
+  With `"forward"` it sends the packet to the owner (below).
   After a takeover or failback a long-lived subscriber can hold blocks in
   slices owned by both nodes. It is then homed on both: each node
   translates with its own blocks, each attributed by that node's
@@ -465,12 +481,15 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   router may send it to the returned node while its port block stays on the
   other, or the reverse. Seen with the default settings on v0.5.1; the one
   outage timed on the test VMs lasted 2 h 19 min, and it can last longer
-  while the IPv4 side keeps sending. From the
-  code, the same can follow a crash with three or more members (untested).
+  while the IPv4 side keeps sending. The same
+  can follow a crash with three or more members: in a VM run with `drop`, the
+  crash of one of three cut off 5 of 16 subscribers. **`drop` is still the
+  default, so this still happens unless you enable `forward`** (next item;
+  after v0.5.1).
   Watch `plat_cluster_steer_missteered_total` and
   `plat_drops_total{reason="tcp_no_state"}` after a failback; the first does
-  not count TCP segments of existing connections. Two settings help, neither
-  is a fix:
+  not count TCP segments of existing connections. Without `forward` two
+  settings help, neither is a fix:
   - `mode = "count"` under `[cluster.steering]`, on every node: the node that
     receives the subscriber serves its **new** connections. TCP connections
     already open on the other node still die. The subscriber can then have
@@ -483,6 +502,81 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   Both are read at start, and restarting a node moves its slices, which can
   itself trigger the problem. Change them in a maintenance window, one node
   at a time, waiting until the restarted node is in sync.
+- **Forwarding to the owner (`steering.mode = "forward"`, opt-in, after
+  v0.5.1)**: a node that receives a packet of a subscriber homed on another
+  member sends it there, so failback and growth do not cut subscribers off.
+  Tested on arm64 VMs with small tables only: failback and growth with two
+  data members, a crash with three. No subscriber was cut off, but some
+  checks failed (LINUX_VERIFICATION, "Steering mode `forward`").
+
+  Requirements:
+  - **An isolated cluster network that is not the access network.** The
+    packets cross it in clear text, and the rules check the interface, not
+    the sender (POAM-049).
+  - HA, `nat64.paired_pooling = true` (the default; in the digest, so change
+    it on all members together), and the same `translation.nat64_prefix` on
+    every member. A different prefix is not detected: servers then drop the
+    forwarded packets.
+  - One /96 `steer_prefix` per member, listed for every member on every node,
+    and the cluster interfaces in `translation.cluster_interfaces`. The prefix
+    must not contain any cluster address or `icmp_source_v6`.
+  - On every node a persistent route for each **peer's** /96 to that peer over
+    the cluster network, for example
+    `ip -6 route add 2001:db8:5e:2::/96 via <peer cluster address> dev eth1`.
+    Do not add the node's own prefix (the setup script routes it to the TUN)
+    and do not announce these prefixes to the access edge or upstream.
+  - `translation.ipv6_mtu` not above the path MTU between the members. It is
+    also the largest packet sent on; longer ones get Packet Too Big. Lowering
+    it also lowers the size of **all** translated IPv4 to IPv6 packets. If it
+    is too high, large packets are lost silently.
+  - No host firewall rule that drops packets conntrack calls invalid;
+    forwarded packets are among them. The setup script warns, but does not see
+    iptables-legacy rules, jumps to a chain that drops, or rules loaded later.
+    A reverse-path filter must accept client sources on the cluster interface
+    (not tested).
+
+  Enable it one node at a time, waiting for sync after each restart, in a
+  maintenance window (restarts move slices, and the known issue above can
+  occur until the last step is done):
+  1. Upgrade **every** node, configuration unchanged. v0.5.1 rejects the new
+     keys. With an older peer present a node in `forward` can wait up to 30 s
+     before it takes its first slice or is ready for failback (5 s if that
+     peer announces nothing).
+  2. On every node add the prefixes and interfaces and the routes, mode still
+     `drop`. The node now accepts forwarded packets.
+  3. Set `mode = "forward"` node by node.
+
+  After each restart look for `plat-tun-setup: warning:` and for
+  `steering mode ...; steering prefixes: ...` in the journal, and compare the
+  latter between nodes. It is a journal line, not an audit record.
+
+  Watch `plat_cluster_steer_forwarded_total` against
+  `plat_cluster_steer_received_total` on the other nodes: a broken path between
+  the members shows only there. `plat_cluster_steer_missteered_total` rises in
+  normal operation in this mode.
+
+  Limits:
+  - A subscriber can still get a second home, and so a second IPv4 address,
+    when its first packets reach two nodes within milliseconds (a Linux edge
+    router does this while the link-layer addresses of its next hops are
+    unresolved, so keep them resolved), when a home
+    announcement is lost or the directory is full, when the wait for homes at
+    start ran out (`plat_cluster_homes_unconfirmed_total`), next to a node on
+    `drop`, `count` or an older version, or if `count` gave it two before. It
+    lasts until the subscriber is idle on one node.
+    `plat_cluster_dual_home_total` reports it; alert on that metric only in
+    `forward`, because in the other modes two homes are normal.
+  - Packets of **one** forwarded subscriber do not scale across workers: they
+    share one lock on the first node. In a bench on a busy macOS host, one
+    worker forwarded about 17 million packets/s for a single subscriber and
+    eight workers about 3.7 million (engine only, no I/O). Other subscribers
+    are affected only on the same table shard.
+  - A forwarded packet costs work on two nodes. Allow for it after an outage.
+  - A growth step still moves all affected slices at once (POAM-017(a)).
+  - In every mode the route hooks run one after another. After a failback of
+    10 slices the last route moved 1 to 2 s after the takeover on the test VMs
+    (3.8 s once); return traffic of that slice goes to the old owner until
+    then, so flows can pause (POAM-017(a)).
 - **ECMP hash**: the router must hash the IPv6 side on the source address
   only. On a Linux router the default policy 0 also uses the flow label and
   splits a subscriber across nodes. Use:
@@ -517,6 +611,7 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   --member <id>` hands the slices back.
 - **Test bed**: `deploy/lima/` (plat-linux-2, plat-edge) and
   `deploy/tests/cluster/` (setup.sh, failure cases F1-F13 via run-all.sh,
+  `PLAT_STEERING=drop|count|forward`, `steer-check.sh`,
   attrib-check.sh; `xdp-setup.sh` then `f14-xdp-fence-takeover.sh` for
   the XDP fast path on both nodes, LINUX_VERIFICATION L30). The VMs share the Lima `user-v2` network (no host
   prerequisite beyond Lima; add it to an existing plat-linux with

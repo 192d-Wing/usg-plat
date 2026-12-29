@@ -208,7 +208,9 @@ contiguous mode prints its share, HA prints `[]` and the
 `cluster_slice_acquire` records follow), `cluster.slice_count` (full count)
 and `cluster.member_count`. All nodes of one cluster must log the same
 digest; a different digest is refused on the peer channel
-(`cluster_peer_rejected` `digest_mismatch`).
+(`cluster_peer_rejected` `digest_mismatch`). The digest does not cover the
+steering mode, the steering prefixes or the NAT64 prefix (see "Metrics and
+health", cluster steering).
 
 ```json
 {"@timestamp":"2026-10-29T08:00:00.000000Z","plat.schema":8,"event.sequence":1,"event.kind":"event","event.category":"network","event.action":"service_start","observer.type":"nat64","observer.name":"plat-01","plat.node_id":0,"event.outcome":"success","service.version":"0.1.0","plat.fips":true,"plat.fips_provider":"aws-lc-rs-fips","cluster.node_id":0,"cluster.mode":"ha","cluster.config_digest":"9f2c…(64 hex)","cluster.slices":[],"cluster.slice_count":0,"cluster.member_count":2,"plat.xdp.mode":"off"}
@@ -860,7 +862,11 @@ Given `(ipv4, port, time)` from an external report:
    the evidence, and compare `cluster.config_digest` of every node's
    `service_start`. With HA, ownership at `time` is the node with the latest
    `cluster_slice_acquire` for the slice (highest `cluster.epoch`) not yet
-   followed by its `cluster_slice_release`.
+   followed by its `cluster_slice_release`. With
+   `cluster.steering.mode = "forward"` the packet may have entered the
+   cluster through another member. That member assigns nothing and writes no
+   record; the owner's record is the only one, and it does not show the
+   detour.
 6. If the record falls in a pruned file, the newest `audit_retention_prune`
    records name what retention removed (`deleted`) and when.
 
@@ -926,8 +932,13 @@ for `nat_port_block_release` (same address and range), `service_stop`,
   `subscriber_table_full`, `held_syn_limit` (held-SYN cap full),
   `aggregate_subscriber_limit` (new subscriber's
   aggregate prefix full), `cluster_fenced` (slice fenced or adopting on
-  this node), `missteered` (HA `steering.mode = "drop"`: new subscriber
-  homed on another member); fragments: `fragment_timeout` (incomplete
+  this node; with `steering.mode = "forward"` also a packet refused while the
+  subscriber's home slice changes hands), `missteered` (HA
+  `steering.mode = "drop"`: new subscriber homed on another member;
+  `"forward"`: a packet for another member that could not be sent on),
+  `steer_loop` (HA: a packet steered here by another member whose subscriber
+  is homed elsewhere again; never sent on twice). `too_big` and `hop_limit`
+  also cover packets that would have been steered. Fragments: `fragment_timeout` (incomplete
   datagram expired), `fragment_overlap` (overlap or duplicate, RFC 5722;
   the datagram is poisoned), `fragment_tiny` (first fragment short of the
   transport header or the IPv6 header chain, IPv4 TCP offset 1),
@@ -1027,7 +1038,8 @@ for `nat_port_block_release` (same address and range), `service_stop`,
   `plat_cluster_session_hints_enabled` (0 `session_hints = "off"`, 1
   `"tcp"`, 2 `"tcp_udp"`), counters
   `plat_cluster_session_hints_total{proto,result}` (`proto` `tcp` or `udp`;
-  `sent`: hints batched to backups by this node as primary; `applied`:
+  `sent`: hints batched to backups by this node as primary, for TCP each time
+  a session becomes ESTABLISHED but at most once per about 61 s and session; `applied`:
   hints stored in this node's shadow as backup),
   `plat_cluster_session_hints_refused_total{proto,reason}` (`no_bib`, split
   by `proto`: the hint's BIB was not in the shadow; a TCP `no_bib` marks the
@@ -1062,11 +1074,39 @@ for `nat_port_block_release` (same address and range), `service_stop`,
   with per-subscriber session counts.
   their resync. The `slice acquired` journal line gains `sessions`;
   and the per-worker
-  `plat_cluster_steer_missteered_total`, `plat_cluster_reserve_starved_total`,
+  `plat_cluster_steer_missteered_total` (with `steering.mode = "forward"` it
+  also counts packets that were sent on, so it rises in normal operation;
+  change alerts on it), `plat_cluster_reserve_starved_total`,
   and `plat_pool_paired_exhausted_total` (strict paired pooling refused: the
   subscriber's address is full while other addresses have free blocks).
   `GET /cluster` returns the view and per-slice owners as JSON. `/healthz`
   returns 503 for 60 s after a duplicate member id was seen.
+- Cluster steering (HA; metrics and a journal line only, schema stays 8):
+  - Gauge `plat_cluster_steering_mode`: 0 `count`, 1 `drop`, 2 `forward`.
+    Alert when nodes differ outside a planned change.
+  - `plat_cluster_steer_forwarded_total` (packets this node sent to the
+    owner) and `plat_cluster_steer_received_total` (packets that arrived at
+    this node's steering prefix, in any mode). Alert when forwarded rises on
+    one node and received does not rise on the others: `platd` cannot see a
+    broken path between the members in any other way.
+  - `plat_cluster_steer_healed_total`: reports of a stale home, sent by the
+    node where packets looped for 10 s. A sustained `steer_loop` rate without
+    healing needs a look at the views of the members.
+  - `plat_cluster_homes_unconfirmed_total`: waits for the subscriber homes of
+    the live members that ran out (one per wait, not per view). The node then
+    goes on without them and can give a subscriber a second home. Alert on it
+    outside an upgrade.
+  - `plat_cluster_dual_home_total`: home announcements from a peer for a
+    subscriber that is also served here. It counts again at each
+    announcement, so it is not a number of subscribers. **Alert on a rise only
+    in `forward`:** in `drop` and `count` a subscriber can normally hold
+    blocks on two nodes.
+  - Journal line at start: `steering mode ...; steering prefixes: ...`. It is
+    a journal line, **not an audit record**: it has no sequence number, is not
+    in the hash chain and reaches a SIEM only if the journal is shipped.
+    `service_start` has no steering field, and `cluster.config_digest` covers
+    neither the mode, the steering prefixes nor `translation.nat64_prefix`.
+    Compare the line between nodes after every change.
 - XDP fast path (only with `[xdp]` enabled and the fast path attached;
   schema 8, decision Q7: separate families, the existing ones stay slow-path
   only, so a total is `plat_v6_to_v4_total + plat_xdp_packets_total{dir="v6_to_v4"}`):

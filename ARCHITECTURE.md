@@ -454,6 +454,8 @@ Tested in-process (loopback mTLS, simulated clocks and links) and on three
 VMs (LINUX_VERIFICATION L19–L23). On v0.5.1 crash takeover passes, but a
 planned failback can cut off subscribers first seen during the outage: their
 block stays on one node while ECMP sends them to the other (POAM-017(b)).
+That is still so with the default `steering.mode = "drop"`; the opt-in
+`"forward"` (after v0.5.1) sends their packets to the owner.
 
 ```mermaid
 flowchart LR
@@ -495,8 +497,9 @@ flowchart LR
   slice dirty). `plat-repl` sends a snapshot then the stream to the slice's
   backup; the backup is **in sync** after the snapshot end is acked. ICMP
   sessions are not replicated; with
-  `cluster.ha.session_hints = "tcp"` (default) the primary sends one
-  session hint per TCP connection when it first becomes ESTABLISHED (peer
+  `cluster.ha.session_hints = "tcp"` (default) the primary sends a
+  session hint each time a TCP session becomes ESTABLISHED, at most once per
+  about 61 s and session, with earlier repeats put off (peer
   `SessHint`, snapshot `Sess` records; at most 4 remotes per BIB in the
   shadow). With the opt-in `"tcp_udp"` it also sends one hint per UDP
   session once the session has seen both directions and is
@@ -542,8 +545,35 @@ flowchart LR
   on subscriber creation a remote home is counted and, by default with HA,
   dropped (`missteered`). With `mode = "count"` the receiving node serves
   new flows itself, from its own blocks. TCP segments without a mapping are
-  dropped before this check (`tcp_no_state`) in both modes. Forwarding to
-  the owner is phase 2 (POAM-017(b)).
+  dropped before this check (`tcp_no_state`) in both modes.
+- **Steering mode `forward`** (opt-in): packets without a mapping whose
+  subscriber is homed on another member, including TCP without state,
+  fragments and unfragmented ICMPv6 errors, are sent to the owner. The first
+  node replaces the NAT64 prefix of the destination with the owner's /96
+  `steer_prefix` (`Nat64::steer_out`) and keeps no state; the kernel routes
+  the packet over the cluster network; the owner restores the prefix and runs
+  the normal path with all checks (`Nat64::steered_in`). The mode is read
+  only after a missed lookup, and for fragments.
+  - One hop is structural: a steered packet runs in its own compile-time mode
+    that cannot send it on (`steer_loop`). After 10 s of loops the node sends
+    `SubGone`, which removes the stale home at its peers.
+  - Homes resolve through the slice owners of the current view, so one view
+    change re-targets every subscriber of a moved slice. While a slice changes
+    hands nothing is created for its subscribers (`cluster_fenced`).
+  - `SnapshotEnd` follows the home announcements due to that peer. A member
+    also asks every live member whether it has all its homes, with the existing
+    `SyncStatus` message (`in_sync = false` asks, `true` confirms; membership
+    ignores both between live members, and the encoding and `PROTO_VERSION` 2
+    are unchanged). Without the answers it does not take its first slice or
+    report itself ready for failback, for 5 s without a home from an
+    unconfirmed member and 30 s in total. After giving up it goes on, and
+    stays ready without a new check until it has served a slice.
+  - Lock cost for a forwarded UDP packet or SYN: `bib6`, `subs` and the
+    directory nested, then the directory once more. All flows of one
+    subscriber share the `subs` and directory shard, so one forwarded
+    subscriber does not scale across workers.
+  - Packets between members are in clear text and checked by interface only
+    (POAM-049). Remaining causes of a second home: POAM-017 (b).
 - **Routes**: platd does not speak BGP. Serialized out-of-process hooks
   (`<slice-cidr> <epoch> <reason>`, cleared environment, own process group,
   killed on timeout, directory ownership re-checked before each exec) plus
@@ -584,6 +614,7 @@ flowchart LR
 | Host forwarding | nftables `inet plat` forward chain, default drop, installed by `plat-tun-setup.sh` before forwarding is enabled, persisted in `/etc/nftables.d/plat.nft` (glob include), and guarded by `plat-fwguard` (forwarding off if the table is missing or modified; residual window for direct `nft` changes, POAM-019). Verified on Linux (LINUX_VERIFICATION.md L5, L15) |
 | XDP fast path (`[xdp]`, off by default) | runs before netfilter: forwards only exact matches of sessions `platd` created (key echo, `LIVE` slot, slice `Active` and generation, dead-man deadline, FIB result incl. `FWD_DISABLED`, egress allow-list, ingress role); everything else passes unmodified into the host policy above. Host filters other than `inet plat` and the forwarding sysctl, `rp_filter` and tc do not see fast-path packets (POAM-037). Pins reachable only by root and group `plat`; `CONFIG` frozen and digest-checked |
 | Cluster peers (HA) | mutual TLS 1.3 with a dedicated peer CA, typed identity bound to the claimed member id, source address pinned on the accepting side, config digest cross-check, duplicate-id refusal, replication accepted only from the slice owner; one trust domain (POAM-032); operator socket limited to uid 0 or the daemon uid |
+| Steered packets between members (`cluster.members.steer_prefix`) | nftables rules admit them only on `translation.cluster_interfaces`, by client source (not the ICMPv6 errors) and prefix, checked by platd at start in every steering mode (`steer_guard.rs`); the owner repeats client and destination policy. Not encrypted, and the sending node is not authenticated: the cluster network must be isolated and must not be the access network (POAM-049) |
 | Management | read-only metrics and health; plaintext only on loopback, otherwise mutual TLS 1.3 with client certificate, full-chain revocation and typed allow-list, per-IP and global connection caps; every mTLS connection audited |
 | Revocation sources (OCSP responders, CRL distribution points) | plaintext HTTP of signed objects; strict DER and HTTP parsing, size caps, per-chain time budget; `hard_fail` by default; name resolution by the built-in hickory resolver (plain UDP/TCP DNS, resolv.conf/hosts, nsswitch bypassed: POAM-045), bounded by the same budget, 64 queued jobs, 32 lookups, one per host, cancelled at the deadline (POAM-025 (a)); DNS answers are not trusted beyond steering the fetch of a signed object |
 | Audit destinations | local 0640 file in a `plat:plat-log` 2750 directory with an unkeyed hash chain (POAM-003); best-effort syslog to SIEM collectors; TLS 1.3 (RFC 5425) with CA-pinned, revocation-checked collectors when `transport = "tls"` |

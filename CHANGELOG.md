@@ -9,11 +9,90 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   failback, subscribers first seen while a node was down can lose all
   connectivity, because the router sends them to one node while their port
   block stays on the other. It lasted 2 h 19 min in the one run that
-  measured it (default timers). Workaround: `cluster.steering.mode = "count"`
+  measured it (default timers). The crash of one of three or more data
+  members has the same effect: 5 of 16 subscribers in a VM run. Remedy:
+  `cluster.steering.mode = "forward"` (below); the default stays `"drop"`.
+  Workaround without it: `cluster.steering.mode = "count"`
   restores new connections; TCP connections already open on the other node
   still die, and a subscriber can get one IPv4 address per node (README).
   `failback_delay_secs = 0` makes failback manual; it does not prevent the
   loss.
+- Cluster HA (CP-10, POAM-017(a)), present in v0.5.1: route hooks run one
+  after another, so after a failback of 10 slices the route of the last one
+  moved 1.0 to 1.9 s after its slice (3.8 s in one VM run). Until then return
+  traffic for that slice goes to its old owner and is dropped.
+
+### Added
+- Cluster HA (CP-10, SC-7(5), POAM-017(b)): opt-in
+  `cluster.steering.mode = "forward"`. A node that receives a subscriber
+  whose port block is on another member sends the packet to that member
+  instead of dropping it, so a failback, growth or a crash with three or more
+  members no longer cuts such subscribers off. The default with HA stays
+  `"drop"`; `"count"` is unchanged. Requirements, checked at start:
+  - `[cluster.ha] enabled = true` and `nat64.paired_pooling = true` (the
+    default);
+  - `steer_prefix` in every `[[cluster.members]]` entry: a /96 of its own per
+    member, outside `nat64_prefix` and `client_prefixes`, containing no
+    `peer_addr`, listen or witness address or `icmp_source_v6`;
+  - `translation.cluster_interfaces`, now also valid without
+    `cross_node_hairpin` when a `steer_prefix` is set.
+
+  Not checked at start: the operator routes each peer's /96 to that peer over
+  the cluster network (the setup script only warns), and every node runs this
+  version before the first one uses `forward`. Forwarded packets are neither
+  encrypted nor authenticated between nodes, so the cluster network must be
+  isolated and must not be the access network.
+- Host policy for steering (SC-7, AC-4): with a `steer_prefix` and
+  `cluster_interfaces`, in every mode, `plat-tun-setup.sh` routes the own
+  prefix to the TUN and admits steered packets on the cluster interfaces
+  only. `platd` refuses to start if those rules are missing or wider.
+  `check-config --format env` prints `PLAT_STEER_PREFIX`, `PLAT_STEER_PEERS`,
+  `PLAT_STEER_FORWARD` and `PLAT_IPV6_MTU`.
+- Metrics (SI-4): `plat_cluster_steering_mode` (0 count, 1 drop, 2 forward),
+  `plat_cluster_steer_forwarded_total`, `plat_cluster_steer_received_total`,
+  `plat_cluster_steer_healed_total`, `plat_cluster_homes_unconfirmed_total`,
+  `plat_cluster_dual_home_total`, and the drop reason `steer_loop` in
+  `plat_drops_total` and the periodic counter records. With HA, `platd` logs
+  the steering mode and all prefixes at start. `LOG_SCHEMA_VERSION` stays 8.
+
+### Changed
+- Cluster HA (CP-10, POAM-028): a TCP session hint is sent each time a
+  session becomes established, also after a RST or on a reused 5-tuple, but
+  at most once per about 61 s and session. Before, only the first
+  establishment was hinted.
+- Cluster HA, every steering mode: a node reports a slice snapshot as
+  complete only after it has sent the subscriber homes due to that peer.
+  `PROTO_VERSION` stays 2 and the message encoding is unchanged.
+
+### Upgrade notes
+- From v0.5.x with an unchanged configuration: one node at a time, waiting
+  until the restarted node is in sync. No full stop. Every restart moves
+  slices, so the known issue above can occur until all nodes use `forward`;
+  use a maintenance window.
+- To enable `forward`:
+  1. Install this version on every node.
+  2. On every node set `translation.cluster_interfaces` and every member's
+     `steer_prefix`, and route each peer's /96 to it over the cluster
+     network. Keep the mode, restart, and look for
+     `plat-tun-setup: warning:` in the journal. Steps 1 and 2 can share a
+     restart: v0.5.x never sends steered packets.
+  3. When all nodes have done this, set `mode = "forward"` node by node.
+- `translation.ipv6_mtu` must not exceed the MTU of the path between members.
+  Larger packets get Packet Too Big from `platd`; if the path is smaller than
+  `ipv6_mtu`, they are lost. Lowering it affects all IPv6 traffic.
+- `forward` does not work with a host firewall that drops packets conntrack
+  calls invalid on the forward path. The setup script warns about the
+  nftables rules it can recognise.
+- Mode and prefixes are not in the configuration digest, so nodes that
+  disagree are not refused: compare `plat_cluster_steering_mode` and the
+  start line between nodes.
+- Alert on `plat_cluster_steer_forwarded_total` rising without
+  `plat_cluster_steer_received_total` on the peers (broken path), and on any
+  rise of `plat_cluster_dual_home_total` or, outside an upgrade,
+  `plat_cluster_homes_unconfirmed_total`.
+- Rollback: first set every node back to `drop`. Before installing v0.5.x,
+  remove `steer_prefix`, and `cluster_interfaces` unless
+  `cross_node_hairpin = true`; v0.5.x refuses to start with them.
 
 ### Documentation
 - Three-VM cluster results for v0.5.1 (LINUX_VERIFICATION L19, L21): crash
@@ -31,6 +110,19 @@ All notable changes follow [Keep a Changelog](https://keepachangelog.com/) and S
   just before a block release as a violation.
 
 ### Fixed
+- TCP (RFC 5382 REQ-5): a connection that reused the 5-tuple of one closed
+  less than `timeouts.tcp_transitory_secs` (default 240 s) earlier kept the
+  closed connection's timer and was cut off when it ran out, even while
+  active. Affects every release since v0.2.0, with or without HA. A new SYN
+  now starts a new connection (a deviation from the text of RFC 6146
+  §3.5.2.2). Remaining case: a SYN reusing a connection that only one side
+  has closed.
+- `platd` could not start with `cross_node_hairpin = true` when the service
+  itself had created `/etc/nftables.d`: the directory was not accessible to
+  the `plat` account (`Permission denied` on `plat.nft.expected`). Reproduced
+  on a build of the v0.5.1 tag. The setup script now adds search permission
+  for others (`o+x`) to that directory, only when `platd` needs the file and
+  cannot read it; the manual `chmod` is no longer needed.
 - Shutdown (SC-5, AU-12): the revocation refresher checked for a stop only
   between passes, so with unreachable OCSP/CRL servers `platd` could wait
   for every due source in turn, with forwarding already down and
