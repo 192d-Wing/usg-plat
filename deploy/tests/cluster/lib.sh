@@ -129,8 +129,10 @@ wait_until() {
 METRICS_CMD='curl -s --max-time 2 127.0.0.1:9464/metrics'
 # Prometheus value (summed over matching series) from a node's /metrics.
 metric() {
-    vm "$1" "$METRICS_CMD" 2>/dev/null |
-        awk -v m="$2" 'index($0, m) == 1 { s += $NF } END { print s + 0 }'
+    metric_vm=$1
+    metric_name=$2
+    vm "$metric_vm" "$METRICS_CMD" 2>/dev/null |
+        awk -v m="$metric_name" 'index($0, m) == 1 { s += $NF } END { print s + 0 }'
 }
 active_slices() { metric "$1" 'plat_cluster_slices{state="active"'; }
 fenced_slices() { metric "$1" 'plat_cluster_slices{state="fenced"'; }
