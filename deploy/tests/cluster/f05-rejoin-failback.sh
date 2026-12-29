@@ -18,7 +18,7 @@ if ms=$(wait_until 60000 metric_gt "$A" 'plat_cluster_slices{state="backup_in_sy
 else
     fail "A never reached backup_in_sync"
 fi
-PUSH_FLOWS=50 IDLE_FLOWS=20 traffic_start $((FAILBACK_SECS + 45))
+PUSH_FLOWS=50 IDLE_FLOWS=20 UDP_PUSH_FLOWS=${UDP_PUSH_FLOWS:-0} DNS_QPS=${DNS_QPS:-0} traffic_start $((FAILBACK_SECS + 45))
 if ms=$(wait_until $(((FAILBACK_SECS + 40) * 1000)) slices_eq "$A" "$a_slices"); then
     pass "A failed back to $a_slices slices after $ms ms"
 else

@@ -59,9 +59,9 @@ each item.
 | L16 | Crash and restart behaviour; start limit | CP-10, SC-24, AU-9 | POAM-009 | PASS (run 3) |
 | L17 | TUN back-pressure is counted, not a stall | SC-5, SI-4 | — | PARTIAL (run 2): kernel drops exported; `tx_queue_full` path unexercised |
 | L18 | `.deb` and `.rpm` install, upgrade and removal | CM-2, CM-6, AC-6, AU-9 | — | NOT RUN |
-| L19 | Cluster HA failover: node crash, VM loss, hook failure (F1, F2, F11) | CP-10, SC-5(2), AU-12, SC-24 | POAM-007, POAM-028 | PASS (three-VM run, round 6 build, 2026-10-29; `target/agent-workflow/cluster-ha/three-vm-report.md` (round 6)). F1 `kill -9`: takeover 3830 ms, TCP 200/200, 10 acquire(takeover) + 8 adopt, 0 attribution violations over 219k packets; F2 VM loss: takeover 3433 ms, TCP 200/200, 231k packets 0 violations; F11 hook failure/timeout PASS. Leader crash: 5 round-6 trials poll median 3748 ms, max 3950 ms (27 trials over rounds 2-6, max 4508 ms, all <= 5 s). Crash route cleanup (`deploy/tests/cluster/route-check.sh`): after `kill -9` the dead node withdraws its IPv4 slices and the IPv6 prefix, and a restarted standby announces nothing until it owns a slice Stale for v0.5.0 (TCP and UDP session hints): this run predates TCP session hints, when sessions were not replicated; the F1/F5/F12 scripts now add server-push and idle TCP flows (`PUSH_FLOWS=50 IDLE_FLOWS=20`, `check_pushed 95`) and have **not** been re-run, so no hint behaviour is verified on Linux. |
+| L19 | Cluster HA failover: node crash, VM loss, hook failure (F1, F2, F11) | CP-10, SC-5(2), AU-12, SC-24 | POAM-007, POAM-028 | PASS (three-VM run, round 6 build, 2026-10-29; `target/agent-workflow/cluster-ha/three-vm-report.md` (round 6)). F1 `kill -9`: takeover 3830 ms, TCP 200/200, 10 acquire(takeover) + 8 adopt, 0 attribution violations over 219k packets; F2 VM loss: takeover 3433 ms, TCP 200/200, 231k packets 0 violations; F11 hook failure/timeout PASS. Leader crash: 5 round-6 trials poll median 3748 ms, max 3950 ms (27 trials over rounds 2-6, max 4508 ms, all <= 5 s). Crash route cleanup (`deploy/tests/cluster/route-check.sh`): after `kill -9` the dead node withdraws its IPv4 slices and the IPv6 prefix, and a restarted standby announces nothing until it owns a slice **v0.5.1 re-run (2026-12-27, signed arm64 binary; section below):** F1 PASS with TCP hints (takeover 2909 ms) and with TCP + UDP hints (2574 ms, clean start), all 270 TCP flows alive in each and 50/50 UDP push flows with UDP hints, 0 attribution violations over 245,950 and 266,150 packets; leader crash within 5 s in 50 of 50 trials (max 3714 ms). F2 and F11 not re-run. |
 | L20 | Cluster HA split brain: peer-link partition, isolation, witness down, clock step (F3, F4, F9, F10) | SC-24, CP-10, AU-10 | POAM-007 | PASS (three-VM run, round 6). F3 partition (one view, no dual-active slice, 176k packets 0 violations), F4 isolation (fenced 1959 ms, B active 1315 ms, 10 withdraw hooks, no packets from A after fence), F9 witness down after the F8 load (TCP 200/200, max gap 115 ms, no takeover without quorum), F10 clock step: all PASS |
-| L21 | Cluster HA rejoin, failback and growth (F5, F12) | CP-10, AU-12 | POAM-017(a), POAM-030 | PARTIAL (three-VM run, round 6). F5: A in sync after 833 ms, failback 63.2 s after rejoin, 8 release(handover) records, no `missteered` drops on the standby before failback, UDP max gap 50 ms; but 1/200 TCP flows lost and one flow gapped 26.8 s: the planned handover drops TCP state on the new owner (316 `tcp_no_state` on A in the minute after failback; sessions not replicated, POAM-007(1)/POAM-028). F12 grow: B serves 6/16 after 64.5 s, 6 handed over (6 in flight is the documented deviation POAM-017(a)), TCP 184/200 (92 %) for the same reason Stale for v0.5.0 (TCP and UDP session hints): this run predates TCP session hints, when sessions were not replicated; the F1/F5/F12 scripts now add server-push and idle TCP flows (`PUSH_FLOWS=50 IDLE_FLOWS=20`, `check_pushed 95`) and have **not** been re-run, so no hint behaviour is verified on Linux. |
+| L21 | Cluster HA rejoin, failback and growth (F5, F12) | CP-10, AU-12 | POAM-017(a), POAM-017(b), POAM-030 | **FAIL on v0.5.1** (flow survival; slice moves and attribution records PASS). October run, PARTIAL (three-VM run, round 6). F5: A in sync after 833 ms, failback 63.2 s after rejoin, 8 release(handover) records, no `missteered` drops on the standby before failback, UDP max gap 50 ms; but 1/200 TCP flows lost and one flow gapped 26.8 s: the planned handover drops TCP state on the new owner (316 `tcp_no_state` on A in the minute after failback; sessions not replicated, POAM-007(1)/POAM-028). F12 grow: B serves 6/16 after 64.5 s, 6 handed over (6 in flight is the documented deviation POAM-017(a)), TCP 184/200 (92 %) for the same reason **v0.5.1 re-run (2026-12-27; section below): FAIL.** F5 kept 175/200 (TCP hints) and 102/200 (TCP + UDP hints) TCP flows, F12 102/200 and 146/200: whole subscribers are cut off when the edge and the port-block owner disagree after a planned handover (POAM-017(b)). The flow figures of the October run are not reliable: its edge hashed per flow, not per source. |
 | L22 | Cluster HA identity and config digest: duplicate id, digest mismatch (F6, F7) | IA-3, CM-6, AC-3 | POAM-017(c), POAM-032 | PASS (three-VM run, round 6). F6 impostor refused `duplicate_id` (witness), serves no slice; F7 digest mismatch refused and audited, no replication, `service_start` digests differ |
 | L23 | Cluster HA replication back-pressure and mis-steer (F8, F13) | SC-5, SI-4, SC-7 | POAM-017(b), POAM-029 | PASS (three-VM run, round 6). F8: worker rate within noise (3596 vs 3533 pps), no replication loss, B in sync. F13 fresh /64 (2001:db8:100:336b::/64): mis-steer counted and dropped (13), no block on the non-home node, in steady state and after a platd restart of that node |
 | L24 | Multiqueue TUN keeps every fragment of a datagram on one queue (Q2) | SC-5(2), SC-5 | POAM-035 | PASS (2026-10-29, performance review of `feat/protocol-completeness`): 0/64 IPv4 and 0/64 IPv6 datagrams split across 4 queues |
@@ -475,12 +475,10 @@ path is still unexercised on Linux (covered only by
 - Remove the package: `platd` and the guard are stopped and disabled; the
   config and `/var/log/plat` remain.
 
-### L19–L23 — cluster HA on three VMs (run, PASS in round 6, 2026-10-29)
+### L19–L23 — cluster HA on three VMs (round 6, 2026-10-29; F1, F5, F12 and leader crash on v0.5.1, 2026-12-27)
 
-Branch `feat/cluster-ha` (uncommitted). Nothing below has been executed: the
-VM definitions and scripts are authored and pass `sh -n`, shellcheck and the
-stubbed `make test-deploy` checks only. These items must not be cited as
-evidence until they have a recorded result. (The plan called these L18–L22;
+Run on three VMs in October 2026 (round 6 of `feat/cluster-ha`) and, for F1,
+F5, F12 and the leader-crash trials, on v0.5.1 (2026-12-27). (The plan called these L18–L22;
 L18 was already taken by the package check, so they are numbered L19–L23.)
 
 Topology (`deploy/lima/plat-linux-2.yaml`, `deploy/lima/plat-edge.yaml`; the
@@ -493,7 +491,8 @@ existing `plat-linux` VM is moved to the same network):
   (VNI 205, MTU 1450): 192.168.205.11/.12/.20, fd00:205::11/12/20.
 - Nodes peer with the edge over BGP (BFD); the shipped hooks
   `deploy/hooks/frr-{announce,withdraw}.sh` announce slices; the edge has an
-  L3-hashed ECMP route for the NAT64 prefix to both nodes.
+  ECMP route for the NAT64 prefix to both nodes, hashed on the source address
+  only (since 2026-12-27; per flow before).
 - Throw-away test PKI generated on the edge (EC P-256, serverAuth and
   clientAuth EKU); revocation `off` for the test CA.
 - Harness: `deploy/tests/cluster/setup.sh`, `run-all.sh`, one script per
@@ -526,9 +525,143 @@ above the 5 s target of F1. F1 must be run with the leader as the crashed
 node as well; the result decides whether the target or `lease_ms` changes
 (POAM-007). Update (`feat/ha-election-bound`): the election changed (C1–C7)
 and the 6.2 s figure no longer applies; the new simulated bound and its
-limits are in POAM-007 (2). F1 has not been re-run with the new election.
+limits are in POAM-007 (2). The new election was measured on v0.5.1, see
+below.
 
-Result: **NOT RUN.**
+Results: October 2026 (round 6, before session hints and the new election)
+in the summary table; v0.5.1 below. F2–F4, F6–F11 and F13 were not re-run on
+v0.5.1.
+
+#### v0.5.1 run (2026-12-27)
+
+- Binary: `platd` from the signed v0.5.1 arm64 package
+  (`scripts/verify-release.sh` OK). Same three VMs, plus a temporary third
+  data member (a clone of node B) for the three-member trials. One run per
+  F-case and hint mode unless stated.
+- Lease 3000 ms, heartbeat 500 ms, `failback_delay_secs` 60 (10 for the
+  leader-crash trials, 20 for the steering check), `nat64.max_sessions`
+  1048576 (the 4 000 000 of the example config does not fit the 4 GB node).
+- Traffic per F-case: 200 echo, 50 server-push and 20 idle TCP flows from 8
+  subscribers; with `"tcp_udp"` also 50 server-push UDP flows and 20 DNS-like
+  queries per second.
+- Bed faults corrected before these runs; earlier results of the day are
+  discarded:
+  - The edge used `fib_multipath_hash_policy=0`, which on Linux includes the
+    IPv6 flow label and so spread one subscriber over both nodes. Now policy
+    3 with `fib_multipath_hash_fields=0x1` (source address only). **The
+    October runs had this fault**, so their F5 and F12 flow figures are not
+    reliable.
+  - VM clocks were up to 55 ms apart, more than the 5 ms tolerance of
+    `attrib-check.sh`; B and the edge now follow A with chrony.
+  - A VM clock can jump by years; a case is now reported INVALID when a
+    clock is more than 5 s off the host.
+
+| Case | Hints | Takeover / handover | TCP echo | TCP push | TCP idle | UDP push | Attribution violations | Result |
+|------|-------|---------------------|----------|----------|----------|----------|------------------------|--------|
+| F1 | `tcp` | 2909 ms | 200/200 | 50/50 | 20/20 | — | 0 (245,950 packets) | PASS |
+| F1 (clean start) | `tcp_udp` | 2574 ms | 200/200 | 50/50 | 20/20 | 50/50 | 0 (266,150 packets) | PASS |
+| F1 (first run) | `tcp_udp` | 2801 ms | 177/178 | 42/44 | 18/18 | 44/50 | 0 (227,868 packets) | FAIL, unfair start (below) |
+| F5 | `tcp` | 10 slices back after 56.4 s | 175/200 | 43/50 | 18/20 | — | 0 (records only) | **FAIL** |
+| F5 | `tcp_udp` | 10 slices back after 56.8 s | 102/200 | 27/50 | 11/20 | 50/50 | 0 (records only) | **FAIL** |
+| F12 | `tcp` | B 6/16 after 61.3 s | 102/200 | 27/50 | 10/20 | — | 0 (records only) | **FAIL** |
+| F12 | `tcp_udp` | B 6/16 after 61.2 s | 146/200 | 37/50 | 16/20 | 50/50 | 0 (records only) | **FAIL** |
+
+"Records only": no packets were matched in F5 and F12 (`attrib-check` reports
+0 packets), so only the overlap of the audit records was checked there. F12
+also exceeds 4 handovers in flight (6), the documented deviation POAM-017(a).
+
+Leader crash (`kill -9` of the leader; time to the last
+`cluster_slice_acquire`; no traffic, nearly empty tables):
+
+| Bed | Script | Trials | Min | Median | Max | ≤ 5 s |
+|-----|--------|--------|-----|--------|-----|-------|
+| 2 data members + witness | `takeover-trials.sh 20` | 20 | 3131 ms | 3483 ms | 3714 ms | 20/20 |
+| 3 data members, no witness | `election-trials.sh 30` | 30 | 3116 ms | 3448 ms | 3671 ms | 30/30 |
+
+Peer round trip on this bed is about 0.5 ms, so the trials do not exercise
+the peer delay or the adoption time that limit the simulated bound
+(POAM-007 (2)).
+
+**Cause of the F5 loss (POAM-017(b)).** `steer-check.sh` compares, per
+subscriber, the node the edge sends to (destination MAC on the overlay) with
+the node that holds the port block (audit records):
+
+- Subscribers first seen with both nodes up: 0 of 8 lost in each of two runs.
+- Subscribers first seen while A was down: 2, 4 and 2 of 8 lost after
+  failback. In the last run, the only `during` run with a complete
+  measurement, the comparison predicted all 8 outcomes: the two subscribers
+  sent to A with their block on B lost every flow, and 0 of 2 new
+  connections each succeeded (`tcp_no_state` and `missteered` on A).
+- Not tested separately: that F12 has the same cause.
+
+**`steering.mode = "count"` as a workaround (v0.5.1, 2026-12-28).**
+`PLAT_STEERING=count steer-check.sh during`, four runs, subscribers first
+seen while A was down, `session_hints = "tcp"`, edge packets captured:
+
+| Run | Subscribers whose open TCP flows died | New connections | Attribution violations |
+|-----|---------------------------------------|-----------------|------------------------|
+| 1 | 3 of 8 | 2/2 for all 8 | 0 (209,607 packets) |
+| 2 | 5 of 8 | 2/2 for all 8 | 0 (173,070 packets) |
+| 3 | 3 of 8 | 2/2 for all 8 | 0 (210,166 packets) |
+| 4 | 3 of 8 | 2/2 for all 8 | 0 (211,690 packets) |
+
+- `count` restores new connections, not open TCP flows. Every affected
+  subscriber got a block on a second IPv4 address.
+- The loss follows from the edge's choice and the owner of the subscriber's
+  first block for all 32 outcomes, in both directions (sent to A with the
+  block on B, and the reverse). For runs 1 to 3 that comparison was
+  recomputed from the saved records: the script first counted later blocks
+  too and reported runs 2 and 3 as FAIL for one subscriber each. The rule is
+  corrected in `steer-check.sh`; run 4 used the corrected script and passed.
+- In run 1 an unaffected subscriber also got a second block, on B, as its
+  slice was handed to A.
+- Control with the default `drop`, subscribers first seen with both nodes up
+  (one run): 0 of 8 lost, new connections 2/2 for all 8, 0 violations
+  (267,463 packets).
+
+**How long the outage lasts (default `drop` and timers, one run,
+2026-12-28).** `WATCH_SECS=9000 steer-check.sh during`: 3 of 8 subscribers
+lost their flows and were refused new connections, in both directions. The
+probe, once a minute, found all three refused until they could all connect
+again, 8319 s after the first probe.
+
+- From the audit records: handover at 08:39:54 UTC, the three blocks released
+  at 10:58:45–10:58:46 (2 h 19 min later), new blocks at 10:59:23.
+- That is about 830 s more than `tcp_established_secs` (7440 s) plus the 60 s
+  block linger. Retransmissions from the IPv4 server, which keep refreshing
+  the old sessions, would explain it; packets were not captured during the
+  wait, so this is not confirmed.
+- The test clients had given up their old flows. An IPv4 peer that keeps
+  sending can extend the outage further; there is no upper bound.
+- The script reported this run as FAIL: `attrib-check.sh` listed 3
+  violations. They were a fault of the checker, not of attribution. Its 5 ms
+  clock allowance moved each packet later, and so moved three packets that B
+  sent up to 4.8 ms before its release records past them. Without the
+  allowance the same records give 0 violations. The checker now accepts a
+  packet whose block was open at any time within the allowance (regression
+  cases in `deploy-scripts-test.sh`); re-run on the saved records of all six
+  runs of the day it reports 0 violations (this run: 209,892 packets).
+
+**Unfair start of the first `tcp_udp` F1.** Setup restarted both nodes 4 s
+apart. A then took over 10 slices not in sync and held back all 2016 blocks
+of each for `takeover_quarantine_secs` (600 s), and the case started about
+a minute into that hold, with `port_exhausted` drops. The hold is by design
+(SC-24); the clean rerun passed.
+
+**Open observation.** In both passing F1 runs at least one surviving TCP echo
+flow paused for 27–29 s (`tcp_max_gap_ms` 28,655 and 27,374). Not asserted by
+the script and not explained.
+
+Raw records: those of 2026-12-27 (`target/cluster-ha-test/v0.5.1-run2/`:
+captures, audit files, per-flow results) were lost when `target/` was
+cleared. What remains is the console output of every F1, F5, F12 and
+leader-crash run above except the clean-start `tcp_udp` F1
+(`target/cluster-ha-test/v0.5.1-surviving-logs/`); that F1 and the
+2026-12-27 steering checks have only the figures in this section. Records of
+2026-12-28: `target/cluster-ha-test/v0.5.1-stage1/`. None are in the
+repository.
+
+Result: **F1 and leader crash PASS; F5 and F12 FAIL.**
 
 ### L24 — fragment steering on multiqueue TUN (POAM-035, Q2)
 

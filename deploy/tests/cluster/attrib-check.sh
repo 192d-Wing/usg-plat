@@ -22,7 +22,9 @@
 # Usage: attrib-check.sh [-p packets.txt [-t skew-ms]] audit.jsonl [audit.jsonl ...]
 # -t: packets are stamped by the capturing host (the edge), records by the
 # node; a packet up to skew-ms before its record is accepted (cross-host
-# clock error; the same-clock order is verified on the node itself).
+# clock error; the same-clock order is verified on the node itself). A packet
+# counts as attributed when its block was open at any time from its own stamp
+# to skew-ms later, so the allowance never moves it past a release.
 # Exit: 0 no violation; 1 violations (listed on stdout); 2 usage/input error.
 #
 # Timestamps from different nodes are compared directly: the nodes must be
@@ -90,7 +92,7 @@ if [ -n "$PKTS" ]; then
             if (us < 86400000000) t = sprintf("%s%02d:%02d:%02d.%06dZ", substr(t, 1, 11), int(us / 3600000000),
                 int(us / 60000000) % 60, int(us / 1000000) % 60, us % 1000000)
         }
-        printf "%s||edge|pkt|%s|%s|%s||\n", t, $2, $3, $3 }' "$PKTS" >>"$WORK/events"
+        printf "%s||edge|pkt|%s|%s|%s||%s\n", t, $2, $3, $3, $1 }' "$PKTS" >>"$WORK/events"
 fi
 
 # Stage 2: time order (ISO-8601 UTC with fixed precision sorts lexically;
@@ -104,6 +106,8 @@ function inslice(ip, cidr,   c, len, size) {
     split(cidr, c, "/"); len = c[2] + 0; size = 2 ^ (32 - len)
     return int(ip2n(ip) / size) == int(ip2n(c[1]) / size)
 }
+# Ends an interval; closed[] keeps the last end of each block.
+function close_(k,   p) { split(k, p, SUBSEP); if (k in open) closed[p[1]] = $1; delete open[k] }
 function bad(msg) { nbad++; print "VIOLATION " $1 " " msg }
 {
     ts = $1; obs = $3; act = $4; key = $5 "|" $6 "|" $7; sub_ = $8
@@ -120,7 +124,7 @@ function bad(msg) { nbad++; print "VIOLATION " $1 " " msg }
                 if (open[k] != sub_) bad("block " key " on " obs " attributed to " open[k] " and " sub_)
             } else if (act == "nat_port_block_adopt") {
                 if (open[k] != sub_) bad("block " key " adopted by " obs " for " sub_ " but held by " p[2] " for " open[k])
-                delete open[k]
+                close_(k)
             } else {
                 bad("block " key " allocated by " obs " for " sub_ " while held by " p[2] " for " open[k])
             }
@@ -128,17 +132,17 @@ function bad(msg) { nbad++; print "VIOLATION " $1 " " msg }
         open[key, obs] = sub_
     } else if (act == "nat_port_block_release") {
         nrel++
-        delete open[key, obs]
+        close_(key SUBSEP obs)
     } else if (act == "cluster_slice_acquire") {
         owner[$9] = obs
         for (k in open) {
             split(k, p, SUBSEP); split(p[1], b, "|")
-            if (p[2] != obs && inslice(b[1], $9)) delete open[k]
+            if (p[2] != obs && inslice(b[1], $9)) close_(k)
         }
     } else if (act == "service_start") {
         # A crash writes no release (POAM-009, SIEM_LOGGING.md): a restart
         # of the observer ends every block and slice it held.
-        for (k in open) { split(k, p, SUBSEP); if (p[2] == obs) delete open[k] }
+        for (k in open) { split(k, p, SUBSEP); if (p[2] == obs) close_(k) }
         for (s in owner) if (owner[s] == obs) owner[s] = ""
     } else if (act == "cluster_slice_release") {
         if (owner[$9] == obs) owner[$9] = ""
@@ -147,6 +151,11 @@ function bad(msg) { nbad++; print "VIOLATION " $1 " " msg }
         for (k in open) {
             split(k, p, SUBSEP); split(p[1], b, "|")
             if (b[1] == $5 && b[2] + 0 <= $6 + 0 && $6 + 0 <= b[3] + 0) { hit = 1; break }
+        }
+        # Closed within the allowance: open at the own stamp of the packet ($9).
+        if (!hit) for (k in closed) {
+            split(k, b, "|")
+            if (closed[k] >= $9 && b[1] == $5 && b[2] + 0 <= $6 + 0 && $6 + 0 <= b[3] + 0) { hit = 1; break }
         }
         if (!hit) bad("packet from " $5 ":" $6 " before any allocate/adopt of its block")
     }

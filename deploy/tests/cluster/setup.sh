@@ -62,7 +62,11 @@ ip route replace 203.0.113.0/24 via $E_IP
 EOF
     else
         cat <<'EOF'
-sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1 net.ipv6.fib_multipath_hash_policy=0
+sysctl -qw net.ipv4.ip_forward=1 net.ipv6.conf.all.forwarding=1
+# A subscriber must stay on one node (ARCHITECTURE.md): hash the source
+# address only. Policy 0 ("L3") also hashes the IPv6 flow label, which Linux
+# hosts set per flow and change on a TCP retransmit timeout.
+sysctl -qw net.ipv6.fib_multipath_hash_fields=0x1 net.ipv6.fib_multipath_hash_policy=3
 for ns in cli inet; do ip netns del $ns 2>/dev/null || true; ip netns add $ns; done
 ip link del cli0 2>/dev/null || true   # re-run: the veths can outlive their netns
 ip link del inet0 2>/dev/null || true
@@ -96,7 +100,8 @@ cat >/etc/systemd/system/plat-overlay.service <<'UNIT'
 Description=usg-plat cluster test overlay (VXLAN over Lima user-v2)
 After=network-online.target
 Wants=network-online.target
-Before=frr.service platd.service plat-witness.service
+# Not Before=frr.service: that is an ordering cycle and systemd drops this job at boot.
+Before=platd.service plat-witness.service plat-siem.service plat-flows-server.service
 
 [Service]
 Type=oneshot
@@ -112,6 +117,16 @@ install_overlay "$A" 11 node "$B" "$E"
 install_overlay "$B" 12 node "$A" "$E"
 install_overlay "$E" 20 edge "$A" "$B"
 vm "$A" "ping -c 2 -W 2 $B_IP >/dev/null && ping -c 2 -W 2 $E_IP >/dev/null" || { echo "setup: overlay not reachable" >&2; exit 1; }
+
+# --- clocks: B and the edge follow A over the overlay ------------------------
+# attrib-check compares records and packets across VMs to 5 ms; with separate
+# public NTP sources the VMs were seen 55 ms apart.
+vm "$A" "printf 'allow 192.168.205.0/24\nlocal stratum 8\n' >/etc/chrony/conf.d/plat-testbed.conf && systemctl restart chrony"
+for v in "$B" "$E"; do
+    vm "$v" "[ -f /etc/chrony/chrony.conf.pre-testbed ] || cp /etc/chrony/chrony.conf /etc/chrony/chrony.conf.pre-testbed
+        printf 'server $A_IP iburst minpoll 0 maxpoll 3\nmakestep 0.01 5\nrtcsync\ndriftfile /var/lib/chrony/chrony.drift\n' >/etc/chrony/chrony.conf
+        systemctl restart chrony && chronyc waitsync 30 0.002 0 1 >/dev/null"
+done
 
 # --- PKI (generated on the edge, OpenSSL 3) --------------------------------------
 cat >"$OUT/pki.sh" <<'PKI'

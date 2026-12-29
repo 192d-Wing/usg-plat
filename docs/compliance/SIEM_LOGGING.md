@@ -889,9 +889,8 @@ with `cluster.force:true` or `cluster.reason` `not_authorized` /
 `no_credentials` (AC-3), and every `cluster_view_change` with
 `cluster.reason:"manual"`. In manual mode (`auto_failover = false`) the
 software does not prove that a member taken over is stopped: correlate a
-manual takeover with the operator's change record. Takeover timing is not
-yet verified on a real multi-node network (LINUX_VERIFICATION L19–L23 not
-run).
+manual takeover with the operator's change record. Automatic crash takeover
+was measured on three VMs (LINUX_VERIFICATION L19); manual takeover was not.
 
 Management access review (AC-17, AU-6): group `management_connection` by
 `tls.client.hash.sha256` / `plat.mgmt.allow_entry`; alert on any

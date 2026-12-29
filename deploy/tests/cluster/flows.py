@@ -164,18 +164,18 @@ def client(args):
         if s.connect_ex((args.target, port)) not in (0, errno.EINPROGRESS):
             s.close()
             continue
-        pending[s] = kind
+        pending[s] = (kind, i % args.sources + 1)
         csel.register(s, selectors.EVENT_WRITE)
     deadline = now() + 5
     while pending and now() < deadline:
         for key, _ in csel.select(max(0.0, deadline - now())):
             s = key.fileobj
             csel.unregister(s)
-            kind = pending.pop(s)
+            kind, sub = pending.pop(s)
             if s.getsockopt(socket.SOL_SOCKET, socket.SO_ERROR) != 0:
                 s.close()
                 continue
-            flows[s] = {"last": now(), "gap": 0.0, "alive": True, "kind": kind, "seen": False}
+            flows[s] = {"last": now(), "gap": 0.0, "alive": True, "kind": kind, "seen": False, "sub": sub}
             sel.register(s, selectors.EVENT_READ, "tcp")
     for s in pending:
         s.close()
@@ -368,6 +368,13 @@ def client(args):
     def gap_ms(fs):
         return int(max((f["gap"] for f in fs if f["alive"]), default=0) * 1000)
 
+    # Per subscriber: [flows alive, flows established] over all TCP kinds.
+    by_sub = {}
+    for f in flows.values():
+        e = by_sub.setdefault(str(f["sub"]), [0, 0])
+        e[0] += f["alive"]
+        e[1] += 1
+
     echo = of("echo")
     out = {
         "tcp_flows": len(echo),
@@ -391,6 +398,7 @@ def client(args):
         "udp_push_max_gap_ms": int(max((f["gap"] for f in uflows.values() if f["alive"]), default=0) * 1000),
         "dns_ok": dns_ok,
         "dns_fail": dns_fail,
+        "tcp_by_subscriber": by_sub,
     }
     with open(args.out + ".tmp", "w") as fh:
         json.dump(out, fh)

@@ -18,7 +18,7 @@ vm "$B" "rm -rf /var/lib/plat/cluster/*; install -d -m 0750 /var/lib/plat-audit-
     [ -e /var/log/plat/nat64-audit.jsonl ] && mv /var/log/plat/nat64-audit.jsonl /var/lib/plat-audit-archive/nat64-audit.jsonl.\$(date +%s%6N); true"
 ma=$(audit_mark "$A")
 t_start=$(iso_now "$B")
-PUSH_FLOWS=50 IDLE_FLOWS=20 traffic_start $((FAILBACK_SECS + 60))
+PUSH_FLOWS=50 IDLE_FLOWS=20 UDP_PUSH_FLOWS=${UDP_PUSH_FLOWS:-0} DNS_QPS=${DNS_QPS:-0} traffic_start $((FAILBACK_SECS + 60))
 sleep 5
 platd_start "$B"
 if ms=$(wait_until $(((FAILBACK_SECS + 50) * 1000)) rebalanced_to "$B" 6); then

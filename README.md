@@ -460,6 +460,42 @@ platd check-config -c /etc/plat/platd.toml   # prints the slice table and this n
   allocate/adopt records, and no block is ever held by two nodes. Such a
   subscriber is not mis-steered on either node. Its blocks drift back to a
   single home as they idle out and are released.
+- **Known issue, failback (POAM-017(b))**: a subscriber that first connects
+  while a node is down can lose all connectivity when that node returns: the
+  router may send it to the returned node while its port block stays on the
+  other, or the reverse. Seen with the default settings on v0.5.1; the one
+  outage timed on the test VMs lasted 2 h 19 min, and it can last longer
+  while the IPv4 side keeps sending. From the
+  code, the same can follow a crash with three or more members (untested).
+  Watch `plat_cluster_steer_missteered_total` and
+  `plat_drops_total{reason="tcp_no_state"}` after a failback; the first does
+  not count TCP segments of existing connections. Two settings help, neither
+  is a fix:
+  - `mode = "count"` under `[cluster.steering]`, on every node: the node that
+    receives the subscriber serves its **new** connections. TCP connections
+    already open on the other node still die. The subscriber can then have
+    one IPv4 address per node, its UDP flows can change address and port, and
+    per-subscriber limits apply per node. Both addresses are attributed by
+    their own audit records.
+  - `failback_delay_secs = 0` (manual failback) lets you choose when it can
+    happen.
+
+  Both are read at start, and restarting a node moves its slices, which can
+  itself trigger the problem. Change them in a maintenance window, one node
+  at a time, waiting until the restarted node is in sync.
+- **ECMP hash**: the router must hash the IPv6 side on the source address
+  only. On a Linux router the default policy 0 also uses the flow label and
+  splits a subscriber across nodes. Use:
+
+  ```bash
+  sudo sysctl -w net.ipv6.fib_multipath_hash_fields=0x1 net.ipv6.fib_multipath_hash_policy=3
+  ```
+
+- **Do not restart both nodes together**: a node that takes over slices
+  without a synced copy holds back their port blocks for
+  `takeover_quarantine_secs` (default 600), and new subscribers can be
+  refused (`port_exhausted`) until then. Restart one node, wait until it is
+  in sync, then the other.
 - **Failback** waits for `failback_delay_secs` **and** until the returning
   member reports every slice it backs up in sync (`plat_cluster_slices{state="backup_syncing"} 0`
   on that member). A backup that sees a replication gap asks its primary for
