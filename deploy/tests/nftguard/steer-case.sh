@@ -35,7 +35,7 @@ bad() { echo "FAIL - $1"; fails=$((fails + 1)); }
     openssl x509 -req -in peer.csr -CA ca.crt -CAkey ca.key -CAcreateserial -days 2 -sha256 -extfile peer.ext -out peer.crt
     chmod 0600 ca.key peer.key
 ) >"$ST/openssl.txt" 2>&1
-[ -s "$ST/peer.crt" ] || { echo "test certificates failed: $(cat "$ST/openssl.txt")" >&2; exit 1; }
+[[ -s "$ST/peer.crt" ]] || { echo "test certificates failed: $(cat "$ST/openssl.txt")" >&2; exit 1; }
 {
     awk -v log_path="$ST/log/nat64-audit.jsonl" '
         /^node_count = / { print "node_count = 3"; print "partition = \"slices\""; next }
@@ -57,7 +57,7 @@ bad() { echo "FAIL - $1"; fails=$((fails + 1)); }
     printf '\n[cluster.steering]\nmode = "drop"\n'
 } >"$ST/cfg-drop.toml"
 sed '/^\[cluster.steering\]/,$s/"drop"/"forward"/' "$ST/cfg-drop.toml" >"$ST/cfg-forward.toml"
-if [ "${1:-}" = config-only ]; then
+if [[ "${1:-}" = config-only ]]; then
     echo "$ST"
     exit 0
 fi
@@ -73,13 +73,14 @@ for n in ng-plat ng-ext ng-cl; do ip netns add "$n" || exit 1; done
 "${X[@]}" ip link set lo up
 # link <device in ng-plat> <peer namespace> <subnet>
 link() {
-    ip link add "$1" netns ng-plat type veth peer name "$1p" netns "$2"
-    "${X[@]}" ip addr add "$3::1/64" dev "$1" nodad
-    "${X[@]}" ip link set "$1" up
-    ip netns exec "$2" ip addr add "$3::2/64" dev "$1p" nodad
-    ip netns exec "$2" ip link set lo up
-    ip netns exec "$2" ip link set "$1p" up
-    ip netns exec "$2" ip -6 route add default via "$3::1"
+    local dev=$1 peer_ns=$2 subnet=$3
+    ip link add "$dev" netns ng-plat type veth peer name "${dev}p" netns "$peer_ns"
+    "${X[@]}" ip addr add "$subnet::1/64" dev "$dev" nodad
+    "${X[@]}" ip link set "$dev" up
+    ip netns exec "$peer_ns" ip addr add "$subnet::2/64" dev "${dev}p" nodad
+    ip netns exec "$peer_ns" ip link set lo up
+    ip netns exec "$peer_ns" ip link set "${dev}p" up
+    ip netns exec "$peer_ns" ip -6 route add default via "$subnet::1"
 }
 link ext0 ng-ext fd00:5e:1
 link cl0 ng-cl fd00:5e:2
@@ -89,7 +90,10 @@ setup() {
         PLAT_LOG_GROUP="$U" PLAT_LOG_DIR="$ST/log" PLAT_TMPFILES_CONF="$ST/none" PLAT_NFT_RULES="$ST/nftd/plat.nft" \
         PLAT_NFT_CONF="$ST/none.conf" sh "$SRC/deploy/systemd/plat-tun-setup.sh" "$ST/cfg-drop.toml" >"$ST/setup.txt" 2>&1
 }
-warns() { if grep -q "$2" "$ST/setup.txt"; then ok "$1"; else bad "$1: $(cat "$ST/setup.txt")"; fi; }
+warns() {
+    local what=$1 text=$2
+    if grep -q "$text" "$ST/setup.txt"; then ok "$what"; else bad "$what: $(cat "$ST/setup.txt")"; fi
+}
 
 # --- route warnings with the real `ip route get` -----------------------------------
 setup || { bad "setup failed: $(cat "$ST/setup.txt")"; exit 1; }
@@ -105,20 +109,22 @@ warns "peer route MTU" 'MTU 1400 towards the peer steering prefix 2001:db8:5e:3:
 # tun: must reach the TUN; cl: must leave by cl0; none: must reach nothing.
 want=()
 probe() {
-    want+=("$1 $2")
-    case "$3" in
-        tun) "${X[@]}" python3 -I "$HERE/pkt6.py" tunsend plat0 "$4" "$5" "$2" ${6:+"$6"} ;;
-        *) ip netns exec "ng-$3" python3 -I "$HERE/pkt6.py" send "$4" "$5" "$2" ${6:+"$6"} ;;
-    esac || bad "cannot send $2"
+    local expect=$1 tag=$2 from=$3 src=$4 dst=$5 icmp_type=${6:-}
+    want+=("$expect $tag")
+    case "$from" in
+        tun) "${X[@]}" python3 -I "$HERE/pkt6.py" tunsend plat0 "$src" "$dst" "$tag" ${icmp_type:+"$icmp_type"} ;;
+        *) ip netns exec "ng-$from" python3 -I "$HERE/pkt6.py" send "$src" "$dst" "$tag" ${icmp_type:+"$icmp_type"} ;;
+    esac || bad "cannot send $tag"
 }
 client=2001:db8:100::1
 router=2001:db8:ffff::1
 own=2001:db8:5e:1::c633:6401
 peer3=2001:db8:5e:3::c633:6401
 listen() {
-    "${X[@]}" python3 -I "$HERE/pkt6.py" tunread plat0 "$1" >"$ST/tun.txt" 2>&1 &
-    ip netns exec ng-cl python3 -I "$HERE/pkt6.py" sniff cl0p "$1" >"$ST/cl.txt" 2>&1 &
-    ip netns exec ng-ext python3 -I "$HERE/pkt6.py" sniff ext0p "$1" >"$ST/ext.txt" 2>&1 &
+    local secs=$1
+    "${X[@]}" python3 -I "$HERE/pkt6.py" tunread plat0 "$secs" >"$ST/tun.txt" 2>&1 &
+    ip netns exec ng-cl python3 -I "$HERE/pkt6.py" sniff cl0p "$secs" >"$ST/cl.txt" 2>&1 &
+    ip netns exec ng-ext python3 -I "$HERE/pkt6.py" sniff ext0p "$secs" >"$ST/ext.txt" 2>&1 &
     sleep 2
 }
 # results: the probes since the last listen.
@@ -134,7 +140,7 @@ results() {
         case "$tag" in *-from-cl) ;; *) grep -qx "$tag" "$ST/cl.txt" && got="$got cl" ;; esac
         case "$tag" in *-from-ext) ;; *) grep -qx "$tag" "$ST/ext.txt" && got="$got ext" ;; esac
         got=${got# }
-        if [ "${got:-none}" = "$at" ]; then ok "$tag: $at"; else bad "$tag: got ${got:-none}, want $at"; fi
+        if [[ "${got:-none}" = "$at" ]]; then ok "$tag: $at"; else bad "$tag: got ${got:-none}, want $at"; fi
     done
     want=()
 }
@@ -160,12 +166,13 @@ echo "### rules after the probes"
 # --- start gate: rc 124 = still running at the timeout, gate passed ------------------
 # gate <label> <pass|refuse> <mode> <snapshot>
 gate() {
-    out=$(bash "$HERE/startcheck.sh" "$ST/cfg-$3.toml" "$4" "steer-$1")
-    if [ "$2" = pass ]; then rc=124; else rc=1; fi
-    if echo "$out" | grep -q "rc=$rc " && { [ "$2" = pass ] || echo "$out" | grep -q 'cluster.members.steer_prefix'; }; then
-        ok "start gate $1 ($3): $2"
+    local label=$1 verdict=$2 cfg_mode=$3 snapshot=$4
+    out=$(bash "$HERE/startcheck.sh" "$ST/cfg-$cfg_mode.toml" "$snapshot" "steer-$label")
+    if [[ "$verdict" = pass ]]; then rc=124; else rc=1; fi
+    if echo "$out" | grep -q "rc=$rc " && { [[ "$verdict" = pass ]] || echo "$out" | grep -q 'cluster.members.steer_prefix'; }; then
+        ok "start gate $label ($cfg_mode): $verdict"
     else
-        bad "start gate $1 ($3), want $2: $out"
+        bad "start gate $label ($cfg_mode), want $verdict: $out"
     fi
 }
 SNAP=$ST/nftd/plat.nft.expected
@@ -182,5 +189,5 @@ for mode in drop forward; do
     done
 done
 
-[ "$fails" -eq 0 ] || { echo "$fails check(s) failed; work directory $W" >&2; exit 1; }
+[[ "$fails" -eq 0 ]] || { echo "$fails check(s) failed; work directory $W" >&2; exit 1; }
 echo "all steering checks passed (work directory $W)"

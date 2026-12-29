@@ -40,7 +40,10 @@ setup_three
 add_subs "$SUBS"
 install_flows
 # shellcheck disable=SC2329  # used through wait_until
-edge_paths() { [ "$(vm "$E" "ip -6 route show 64:ff9b:1::/96 | grep -c via")" -eq "$1" ]; }
+edge_paths() {
+    want_paths=$1
+    [ "$(vm "$E" "ip -6 route show 64:ff9b:1::/96 | grep -c via")" -eq "$want_paths" ]
+}
 wait_until 120000 healthy3 >/dev/null || { fail "baseline: slices not active once on three members (A $(active_slices "$A"), B $(active_slices "$B"), C $(active_slices "$C"))"; finish; }
 wait_until 20000 edge_paths 3 >/dev/null || { fail "baseline: the edge does not have three paths to the NAT64 prefix"; finish; }
 sleep 2

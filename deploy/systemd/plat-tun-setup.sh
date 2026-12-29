@@ -302,17 +302,18 @@ mv -f "$NFT_EXPECTED.tmp.$$" "$NFT_EXPECTED"
 # COMPLIANCE MAPPING:
 # - NIST 800-53: AC-6 (Least Privilege) - search permission only, and only when
 #   needed; an unreadable snapshot still refuses the start (platd)
-svc_can_read() { setpriv --reuid "$uid" --regid "$gid" --init-groups -- test -r "$1" 2>/dev/null; }
-if [ "$XHAIRPIN" = 1 ] || [ -n "$STEER_PREFIX" ]; then
+svc_can_read() {
+    read_path=$1
+    setpriv --reuid "$uid" --regid "$gid" --init-groups -- test -r "$read_path" 2>/dev/null
+}
+if { [ "$XHAIRPIN" = 1 ] || [ -n "$STEER_PREFIX" ]; } && ! svc_can_read "$NFT_EXPECTED"; then
+    nft_dir=$(dirname "$NFT_EXPECTED")
+    opened=$(find "$nft_dir" -prune ! -perm -001)
+    [ -z "$opened" ] || chmod o+x "$nft_dir"
     if ! svc_can_read "$NFT_EXPECTED"; then
-        nft_dir=$(dirname "$NFT_EXPECTED")
-        opened=$(find "$nft_dir" -prune ! -perm -001)
-        [ -z "$opened" ] || chmod o+x "$nft_dir"
-        if ! svc_can_read "$NFT_EXPECTED"; then
-            [ -z "$opened" ] || chmod o-x "$nft_dir"
-            echo "plat-tun-setup: warning: $SVC_USER cannot read $NFT_EXPECTED; platd will refuse to start." \
-                "Check the permissions of every directory in that path" >&2
-        fi
+        [ -z "$opened" ] || chmod o-x "$nft_dir"
+        echo "plat-tun-setup: warning: $SVC_USER cannot read $NFT_EXPECTED; platd will refuse to start." \
+            "Check the permissions of every directory in that path" >&2
     fi
 fi
 

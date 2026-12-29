@@ -30,7 +30,7 @@ pub struct ClusterTest {
 }
 
 pub fn cluster_test() -> ClusterTest {
-    let max = (std::thread::available_parallelism().map_or(1, |n| n.get()) / 2).clamp(1, 4);
+    let max = (std::thread::available_parallelism().map_or(1, std::num::NonZero::get) / 2).clamp(1, 4);
     let (count, freed) = &CLUSTER_TESTS;
     let mut n = count.lock();
     while *n >= max {

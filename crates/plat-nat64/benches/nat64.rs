@@ -786,6 +786,31 @@ fn bench_mirror(c: &mut Criterion) {
 /// Most worker threads in the one-subscriber steering benches.
 const STEER_THREADS: usize = 8;
 
+/// One worker thread of the `one_subscriber_*` benches: sends `per` packets,
+/// rotating over the 16 flows `pkts`. `dst`: the steering address of the
+/// owner's side, written over the packets' destination. Setup ends at `ready`.
+fn steer_worker(
+    nat: &Nat64,
+    ctx: &mut WorkerCtx,
+    mut pkts: Vec<Vec<u8>>,
+    dst: Option<&[u8]>,
+    per: u64,
+    ready: &std::sync::Barrier,
+) {
+    if let Some(dst) = dst {
+        for p in &mut pkts {
+            p[24..40].copy_from_slice(dst);
+        }
+    }
+    let mut buf = vec![0u8; HEADROOM + 2048];
+    ready.wait();
+    for k in 0..per {
+        let p = &pkts[(k % 16) as usize];
+        buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(p);
+        black_box(nat.process(&mut buf, HEADROOM, p.len(), ctx));
+    }
+}
+
 /// `cluster.steering.mode = "forward"` (POAM-017 (b)), 512-byte payload:
 /// a packet sent on to its owner (UDP: one missed `bib6` and `subs`
 /// lookup and two in the directory; TCP without state: `bib6` and directory), and the
@@ -868,19 +893,8 @@ fn bench_steer(c: &mut Criterion) {
                         for (t, ctx) in workers.iter_mut().take(threads).enumerate() {
                             let (ready, flow, steered) = (&ready, &flow, &steered);
                             sc.spawn(move || {
-                                let mut pkts: Vec<_> = (0..16).map(|i| flow(s, t, i)).collect();
-                                if own {
-                                    for p in &mut pkts {
-                                        p[24..40].copy_from_slice(&steered[24..40]);
-                                    }
-                                }
-                                let mut buf = vec![0u8; HEADROOM + 2048];
-                                ready.wait();
-                                for k in 0..per {
-                                    let p = &pkts[(k % 16) as usize];
-                                    buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(p);
-                                    black_box(nat.process(&mut buf, HEADROOM, p.len(), ctx));
-                                }
+                                let pkts = (0..16).map(|i| flow(s, t, i)).collect();
+                                steer_worker(nat, ctx, pkts, own.then_some(&steered[24..40]), per, ready);
                             });
                         }
                         ready.wait();

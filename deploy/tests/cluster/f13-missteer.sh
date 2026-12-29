@@ -95,6 +95,7 @@ steer_check() {
 
 # The same in forward mode: the packets reach the home through $other.
 steer_check_forward() {
+    fwd_label=$1
     f0=$(metric "$other" plat_cluster_steer_forwarded_total)
     r0=$(metric "$home" plat_cluster_steer_received_total)
     d0=$(metric "$other" 'plat_drops_total{reason="missteered"}')
@@ -106,19 +107,22 @@ steer_check_forward() {
     r1=$(metric "$home" plat_cluster_steer_received_total)
     d1=$(metric "$other" 'plat_drops_total{reason="missteered"}')
     got=$(sed -n 's/.* \([0-9]*\) received.*/\1/p' "$OUT/ping.txt")
-    if [ "${got:-0}" -eq 10 ]; then pass "$1: 10 of 10 pings answered"; else fail "$1: ${got:-0} of 10 pings answered"; fi
-    if [ $((f1 - f0)) -ge 10 ]; then pass "$1: $((f1 - f0)) packets forwarded by $other"; else fail "$1: only $((f1 - f0)) packets forwarded by $other"; fi
-    if [ $((r1 - r0)) -ge 10 ]; then pass "$1: $((r1 - r0)) packets received by $home"; else fail "$1: only $((r1 - r0)) packets received by $home"; fi
-    if [ "$d1" -eq "$d0" ]; then pass "$1: no missteered drops"; else fail "$1: $((d1 - d0)) missteered drops on $other"; fi
-    info "$1: steer_loop drops on $home in total: $(metric "$home" 'plat_drops_total{reason="steer_loop"}')"
+    if [ "${got:-0}" -eq 10 ]; then pass "$fwd_label: 10 of 10 pings answered"; else fail "$fwd_label: ${got:-0} of 10 pings answered"; fi
+    if [ $((f1 - f0)) -ge 10 ]; then pass "$fwd_label: $((f1 - f0)) packets forwarded by $other"; else fail "$fwd_label: only $((f1 - f0)) packets forwarded by $other"; fi
+    if [ $((r1 - r0)) -ge 10 ]; then pass "$fwd_label: $((r1 - r0)) packets received by $home"; else fail "$fwd_label: only $((r1 - r0)) packets received by $home"; fi
+    if [ "$d1" -eq "$d0" ]; then pass "$fwd_label: no missteered drops"; else fail "$fwd_label: $((d1 - d0)) missteered drops on $other"; fi
+    info "$fwd_label: steer_loop drops on $home in total: $(metric "$home" 'plat_drops_total{reason="steer_loop"}')"
     if vm "$other" "$AUDIT_CAT | tail -n +$((mark + 1))" | grep -F '"event.action":"nat_port_block_allocate"' | grep -qF "\"$SUB::/64\""; then
-        fail "$1: block allocated for $SUB::/64 on $other"
+        fail "$fwd_label: block allocated for $SUB::/64 on $other"
     else
-        pass "$1: no block for $SUB::/64 on $other"
+        pass "$fwd_label: no block for $SUB::/64 on $other"
     fi
     vm "$E" "ip -6 rule del pref 207 2>/dev/null; true"
 }
-steered() { if [ "$STEERING" = forward ]; then steer_check_forward "$1"; else steer_check "$1"; fi; }
+steered() {
+    check_label=$1
+    if [ "$STEERING" = forward ]; then steer_check_forward "$check_label"; else steer_check "$check_label"; fi
+}
 
 if find_home; then
     steered "steady state"

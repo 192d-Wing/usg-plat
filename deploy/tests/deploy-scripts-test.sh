@@ -382,12 +382,16 @@ steer_rules() { sed -n '/"plat-steer-/s/^ *//p' "$RULES"; }
 # steer_setup <hairpin> <cluster interfaces> <own prefix> <peer prefixes>
 sbase=$(echo "$env_out" | grep -Ev '^PLAT_(CLUSTER_HA|CROSS_NODE_HAIRPIN|CLUSTER_IFACES|STEER_PREFIX|STEER_PEERS)=')
 steer_setup() {
+    st_hairpin=$1
+    st_ifaces=$2
+    st_own=$3
+    st_peers=$4
     fake "$sbase
 PLAT_CLUSTER_HA=1
-PLAT_CROSS_NODE_HAIRPIN=$1
-PLAT_CLUSTER_IFACES=$2
-PLAT_STEER_PREFIX=$3
-PLAT_STEER_PEERS=$4"
+PLAT_CROSS_NODE_HAIRPIN=$st_hairpin
+PLAT_CLUSTER_IFACES=$st_ifaces
+PLAT_STEER_PREFIX=$st_own
+PLAT_STEER_PEERS=$st_peers"
     : >"$STATE/calls"
     run_setup "$WORK/fake-platd" >"$WORK/out" 2>&1
 }
@@ -409,8 +413,9 @@ good_routes() {
         '2001:db8:5e:3:: from :: via fe80::3 dev bond0.20 proto bgp src fd00::1 metric 20 mtu lock 1500 pref medium' >"$STATE/routeget"
 }
 good_routes
+CL_IFACES="eth1 bond0.20"
 # Upgrade step 2: prefixes and interfaces set, cross-node hairpin off.
-if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ ! -s "$WORK/out" ]; then
+if steer_setup 0 "$CL_IFACES" "$OWN" "$PEERS" && [ ! -s "$WORK/out" ]; then
     pass "steering prefix and cluster interfaces accepted without cross-node hairpin, no warning"
 else fail "steering setup: $(cat "$WORK/out")"; fi
 # The same file is the fixture of the platd start gate's unit tests.
@@ -469,12 +474,17 @@ else fail "peer prefixes only: $(cat "$WORK/out")"; fi
 
 # Routes to the peers: warnings, never a refused start.
 route_warns() {
-    if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ "$(grep -c 'warning:' "$WORK/out")" = 1 ] && grep -q "$2" "$WORK/out" &&
+    warn_what=$1
+    warn_text=$2
+    if steer_setup 0 "$CL_IFACES" "$OWN" "$PEERS" && [ "$(grep -c 'warning:' "$WORK/out")" = 1 ] && grep -q "$warn_text" "$WORK/out" &&
         grep -q 'ip_forward=1' "$STATE/calls"; then
-        pass "peer route check warns: $1"
-    else fail "peer route check ($1): $(cat "$WORK/out")"; fi
+        pass "peer route check warns: $warn_what"
+    else fail "peer route check ($warn_what): $(cat "$WORK/out")"; fi
 }
-edit_routes() { sed "$1" "$STATE/routeget" >"$WORK/r.tmp" && mv "$WORK/r.tmp" "$STATE/routeget"; }
+edit_routes() {
+    route_edit=$1
+    sed "$route_edit" "$STATE/routeget" >"$WORK/r.tmp" && mv "$WORK/r.tmp" "$STATE/routeget"
+}
 edit_routes '/5e:2::/d'
 route_warns "missing route" 'no route to the peer steering prefix 2001:db8:5e:2::/96'
 good_routes
@@ -489,7 +499,7 @@ route_warns "route MTU" 'MTU 1499 towards'
 good_routes
 # The test bed's values: route MTU equal to ipv6_mtu, no warning.
 edit_routes 's/$/ mtu lock 1500/;s/\(mtu lock 1500\).*/\1/'
-if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ ! -s "$WORK/out" ]; then pass "peer route check: locked route MTU equal to ipv6_mtu"; else fail "locked route MTU equal to ipv6_mtu: $(cat "$WORK/out")"; fi
+if steer_setup 0 "$CL_IFACES" "$OWN" "$PEERS" && [ ! -s "$WORK/out" ]; then pass "peer route check: locked route MTU equal to ipv6_mtu"; else fail "locked route MTU equal to ipv6_mtu: $(cat "$WORK/out")"; fi
 good_routes
 echo 1450 >"$WORK/sys/eth1/mtu"
 route_warns "interface MTU" 'MTU 1450 towards the peer steering prefix 2001:db8:5e:2::/96 (eth1)'
@@ -500,16 +510,24 @@ echo 1500 >"$WORK/sys/eth1/mtu"
 # VM-1: under the unit's UMask=0027 platd's account must still reach the
 # snapshot, in a directory made now and in one left by an earlier release.
 nftd=$WORK/etc/nftables.d
-mode_of() { python3 -Ic 'import os, stat, sys; print(stat.filemode(os.stat(sys.argv[1]).st_mode))' "$1"; }
+mode_of() {
+    mode_path=$1
+    python3 -Ic 'import os, stat, sys; print(stat.filemode(os.stat(sys.argv[1]).st_mode))' "$mode_path"
+}
 umask_setup() { (umask 0027 && steer_setup "$@"); }
 # reach <description> <mode before, - for no directory> <mode after> <hairpin> <own prefix>
 reach() {
+    dir_case=$1
+    dir_before=$2
+    dir_after=$3
+    dir_hairpin=$4
+    dir_own=$5
     rm -rf "$nftd"
-    if [ "$2" != - ]; then mkdir "$nftd" && /bin/chmod "$2" "$nftd"; fi
-    if umask_setup "$4" "eth1 bond0.20" "$5" "$PEERS" && [ "$(mode_of "$nftd")" = "$3" ] && [ ! -s "$WORK/out" ] &&
+    if [ "$dir_before" != - ]; then mkdir "$nftd" && /bin/chmod "$dir_before" "$nftd"; fi
+    if umask_setup "$dir_hairpin" "$CL_IFACES" "$dir_own" "$PEERS" && [ "$(mode_of "$nftd")" = "$dir_after" ] && [ ! -s "$WORK/out" ] &&
         [ "$(mode_of "$RULES.expected")" = -rw-r--r-- ]; then
-        pass "snapshot directory: $1: $3"
-    else fail "snapshot directory: $1: $(mode_of "$nftd"), want $3; $(cat "$WORK/out")"; fi
+        pass "snapshot directory: $dir_case: $dir_after"
+    else fail "snapshot directory: $dir_case: $(mode_of "$nftd"), want $dir_after; $(cat "$WORK/out")"; fi
 }
 reach "new, steering" - drwxr-x--x 0 "$OWN"
 reach "new, cross-node hairpin" - drwxr-x--x 1 ""
@@ -522,14 +540,14 @@ reach "0750 readable through a group or ACL" 0750 drwxr-x--- 0 "$OWN"
 rm "$STATE/svc.reads"
 reach "platd does not read the snapshot" 0750 drwxr-x--- 0 ""
 : >"$STATE/svc.never"
-if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && grep -q "warning: $ME cannot read $RULES.expected; platd will refuse to start" "$WORK/out"; then
+if steer_setup 0 "$CL_IFACES" "$OWN" "$PEERS" && grep -q "warning: $ME cannot read $RULES.expected; platd will refuse to start" "$WORK/out"; then
     pass "snapshot still unreadable: a clear warning"
 else fail "unreadable snapshot: $(cat "$WORK/out")"; fi
 # SEC-008, NIST-008: o+x that does not help is taken back.
 for m in 0750:drwxr-x--- 0700:drwx------ 0751:drwxr-x--x; do
     rm -rf "$nftd"
     mkdir "$nftd" && /bin/chmod "${m%:*}" "$nftd"
-    if umask_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ "$(mode_of "$nftd")" = "${m#*:}" ] && grep -q "cannot read $RULES.expected" "$WORK/out"; then
+    if umask_setup 0 "$CL_IFACES" "$OWN" "$PEERS" && [ "$(mode_of "$nftd")" = "${m#*:}" ] && grep -q "cannot read $RULES.expected" "$WORK/out"; then
         pass "snapshot still unreadable: directory mode ${m%:*} kept"
     else fail "snapshot still unreadable: $(mode_of "$nftd"), want ${m#*:}; $(cat "$WORK/out")"; fi
 done
@@ -540,18 +558,23 @@ sbase_plain=$sbase
 fwd_setup() {
     sbase="$(echo "$sbase_plain" | grep -v '^PLAT_STEER_FORWARD=')
 PLAT_STEER_FORWARD=$1"
-    steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS"
+    steer_setup 0 "$CL_IFACES" "$OWN" "$PEERS"
     rc=$?
     sbase=$sbase_plain
     return $rc
 }
 # invalid_rule <0|1 warnings> <description> <hook> <rule> [text of the warning]
 invalid_rule() {
-    printf 'table inet firewalld {\n\tchain filter_X {\n\t\ttype filter hook %s priority filter + 10; policy accept;\n\t\t%s\n\t}\n}\n' "$3" "$4" >"$STATE/foreign.nft"
-    if fwd_setup 1 && [ "$(grep -c "chain 'inet firewalld filter_X' drop packets ${5:-that conntrack calls invalid}" "$WORK/out")" = "$1" ] &&
-        [ "$(grep -c warning: "$WORK/out")" = "$1" ] && grep -q 'ip_forward=1' "$STATE/calls"; then
-        pass "conntrack-invalid check: $2: $1 warning(s)"
-    else fail "conntrack-invalid check: $2, want $1: $(cat "$WORK/out")"; fi
+    rule_warns=$1
+    rule_what=$2
+    rule_hook=$3
+    rule_text=$4
+    rule_msg=${5:-that conntrack calls invalid}
+    printf 'table inet firewalld {\n\tchain filter_X {\n\t\ttype filter hook %s priority filter + 10; policy accept;\n\t\t%s\n\t}\n}\n' "$rule_hook" "$rule_text" >"$STATE/foreign.nft"
+    if fwd_setup 1 && [ "$(grep -c "chain 'inet firewalld filter_X' drop packets $rule_msg" "$WORK/out")" = "$rule_warns" ] &&
+        [ "$(grep -c warning: "$WORK/out")" = "$rule_warns" ] && grep -q 'ip_forward=1' "$STATE/calls"; then
+        pass "conntrack-invalid check: $rule_what: $rule_warns warning(s)"
+    else fail "conntrack-invalid check: $rule_what, want $rule_warns: $(cat "$WORK/out")"; fi
 }
 invalid_rule 1 "firewalld rule" forward 'ct state invalid drop'
 invalid_rule 1 "set, counter, reject" prerouting 'ct state { invalid, untracked } counter packets 1 bytes 2 reject with icmpx admin-prohibited'
@@ -1203,8 +1226,9 @@ STUB
 /bin/chmod 0755 "$BIN/limactl"
 # bed <commands>: run with lib.sh sourced, in forward mode.
 bed() {
+    bed_cmds=$1
     PATH="$BIN:$PATH" STATE=$STATE PLAT_CLUSTER_OUT=$WORK/bed PLAT_STEERING=forward CASE=host \
-        sh -c ". \"\$0\"; ROOT=$ROOT; OUT=$WORK/bedout; $1" "$BED/lib.sh" 2>&1
+        sh -c ". \"\$0\"; ROOT=$ROOT; OUT=$WORK/bedout; $bed_cmds" "$BED/lib.sh" 2>&1
 }
 mkdir -p "$WORK/bedout"
 
@@ -1216,15 +1240,18 @@ up_json() {
 }
 # up_case <description> <sed edit of the good result> <the only failure, empty: none>
 up_case() {
-    up_json | sed "$2" >"$WORK/bedout/uploads.json"
+    up_what=$1
+    up_edit=$2
+    up_fail=$3
+    up_json | sed "$up_edit" >"$WORK/bedout/uploads.json"
     out=$(bed "check_uploads 2")
     bad_lines=$(echo "$out" | grep '^FAIL' || true)
-    if [ -z "$3" ] && [ -z "$bad_lines" ] && [ "$(echo "$out" | grep -c '^ok')" = 4 ]; then
-        pass "upload verdict: $1"
-    elif [ -n "$3" ] && [ "$(echo "$bad_lines" | wc -l | tr -d ' ')" = 1 ] && echo "$bad_lines" | grep -Fq "$3"; then
-        pass "upload verdict: $1: refused"
+    if [ -z "$up_fail" ] && [ -z "$bad_lines" ] && [ "$(echo "$out" | grep -c '^ok')" = 4 ]; then
+        pass "upload verdict: $up_what"
+    elif [ -n "$up_fail" ] && [ "$(echo "$bad_lines" | wc -l | tr -d ' ')" = 1 ] && echo "$bad_lines" | grep -Fq "$up_fail"; then
+        pass "upload verdict: $up_what: refused"
     else
-        fail "upload verdict: $1: $out"
+        fail "upload verdict: $up_what: $out"
     fi
 }
 up_case "good run" '' ''

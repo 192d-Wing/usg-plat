@@ -126,9 +126,10 @@ wait_until() {
     done
 }
 
+METRICS_CMD='curl -s --max-time 2 127.0.0.1:9464/metrics'
 # Prometheus value (summed over matching series) from a node's /metrics.
 metric() {
-    vm "$1" "curl -s --max-time 2 127.0.0.1:9464/metrics" 2>/dev/null |
+    vm "$1" "$METRICS_CMD" 2>/dev/null |
         awk -v m="$2" 'index($0, m) == 1 { s += $NF } END { print s + 0 }'
 }
 active_slices() { metric "$1" 'plat_cluster_slices{state="active"'; }
@@ -214,14 +215,14 @@ audit_mark() { vm "$1" "$AUDIT_CAT | wc -l" | tr -d ' '; }
 # attribution checker (with the edge packet capture when present).
 attrib() {
     # Counters of this case (hints sent, sessions restored / refused, adoption steps).
-    vm "$A" "curl -s --max-time 2 127.0.0.1:9464/metrics" >"$OUT/metrics-a.txt" 2>/dev/null || true
-    vm "$B" "curl -s --max-time 2 127.0.0.1:9464/metrics" >"$OUT/metrics-b.txt" 2>/dev/null || true
+    vm "$A" "$METRICS_CMD" >"$OUT/metrics-a.txt" 2>/dev/null || true
+    vm "$B" "$METRICS_CMD" >"$OUT/metrics-b.txt" 2>/dev/null || true
     vm "$A" "$AUDIT_CAT" >"$OUT/audit-a.jsonl" || true
     vm "$B" "$AUDIT_CAT" >"$OUT/audit-b.jsonl" || true
     vm "$E" "cat /var/log/plat-siem/siem.jsonl 2>/dev/null" >"$OUT/audit-siem.jsonl" || true
     set -- "$OUT/audit-a.jsonl" "$OUT/audit-b.jsonl" "$OUT/audit-siem.jsonl"
     if [ -n "${C:-}" ]; then
-        vm "$C" "curl -s --max-time 2 127.0.0.1:9464/metrics" >"$OUT/metrics-c.txt" 2>/dev/null || true
+        vm "$C" "$METRICS_CMD" >"$OUT/metrics-c.txt" 2>/dev/null || true
         vm "$C" "$AUDIT_CAT" >"$OUT/audit-c.jsonl" || true
         set -- "$OUT/audit-c.jsonl" "$@"
     fi
@@ -280,9 +281,11 @@ report_lost() {
 # report_unconnected <kind> <established>: the survival percentages count
 # established flows only (UDP flows need no connection: nothing requested).
 report_unconnected() {
-    req=$(flows_field "${1}_requested")
-    case $req in '' | *[!0-9]*) return 0 ;; esac
-    [ "$req" -le "${2:-0}" ] || info "$((req - ${2:-0})) of $req $1 flows never connected"
+    flow_kind=$1
+    flow_est=${2:-0}
+    req=$(flows_field "${flow_kind}_requested")
+    case $req in '' | *[!0-9]*) return 0 ;; *) ;; esac
+    [ "$req" -le "$flow_est" ] || info "$((req - flow_est)) of $req $flow_kind flows never connected"
 }
 # check_flows <min-tcp-survival-%> <max-gap-ms or -> [min-new-conn-%]
 # The gap is taken over the surviving flows; a lost flow counts in the survival.
@@ -368,10 +371,19 @@ dual_active_after() {
 # --- steering: which node a subscriber is sent to and which one owns it ------
 # Nodes are named A, B (and C), subscribers by the hex group <n> of their /64.
 node_vm() { case $1 in A) echo "$A" ;; B) echo "$B" ;; *) echo "${C:-}" ;; esac; }
-sub_ids() { awk -v n="$1" 'BEGIN { for (i = 1; i <= n; i++) printf "%s%x", (i > 1 ? " " : ""), i }'; }
+sub_ids() {
+    sub_count=$1
+    awk -v n="$sub_count" 'BEGIN { for (i = 1; i <= n; i++) printf "%s%x", (i > 1 ? " " : ""), i }'
+}
 # add_subs <n> / del_subs <n>: subscriber /64s 9..n on the edge (setup.sh makes 1-8).
-add_subs() { vm "$E" "for s in $(sub_ids "$1" | cut -d' ' -f9-); do ip -6 addr replace 2001:db8:100:\$s::1/64 dev cli0 nodad; ip -6 -n cli addr replace 2001:db8:100:\$s::10/64 dev cli1 nodad; done"; }
-del_subs() { vm "$E" "for s in $(sub_ids "$1" | cut -d' ' -f9-); do ip -6 addr del 2001:db8:100:\$s::1/64 dev cli0; ip -6 -n cli addr del 2001:db8:100:\$s::10/64 dev cli1; done 2>/dev/null; true"; }
+add_subs() {
+    last_sub=$1
+    vm "$E" "for s in $(sub_ids "$last_sub" | cut -d' ' -f9-); do ip -6 addr replace 2001:db8:100:\$s::1/64 dev cli0 nodad; ip -6 -n cli addr replace 2001:db8:100:\$s::10/64 dev cli1 nodad; done"
+}
+del_subs() {
+    last_sub=$1
+    vm "$E" "for s in $(sub_ids "$last_sub" | cut -d' ' -f9-); do ip -6 addr del 2001:db8:100:\$s::1/64 dev cli0; ip -6 -n cli addr del 2001:db8:100:\$s::10/64 dev cli1; done 2>/dev/null; true"
+}
 
 # edge_map <seconds>: which node the edge really sends each subscriber to:
 # destination MACs of its packets on the overlay (`ip route get` does not match
@@ -382,20 +394,22 @@ del_subs() { vm "$E" "for s in $(sub_ids "$1" | cut -d' ' -f9-); do ip -6 addr d
 # Only frames sent by the edge itself to the NAT64 prefix count as its choice:
 # a steered packet has the same source address and crosses the same overlay.
 edge_map() {
+    map_secs=$1
     for sn in A B ${C:+C}; do
         sv=$(node_vm "$sn")
         echo "mac $(overlay_mac "$sv") $sn"
     done
-    vm "$E" "timeout $1 tcpdump -l -e -n -i plha0 'ip6 and ((ether src $(overlay_mac "$E") and dst host $SERVER6) or dst net $STEER_NET)' 2>/dev/null; true" >"$OUT/edge-ip6.txt"
+    vm "$E" "timeout $map_secs tcpdump -l -e -n -i plha0 'ip6 and ((ether src $(overlay_mac "$E") and dst host $SERVER6) or dst net $STEER_NET)' 2>/dev/null; true" >"$OUT/edge-ip6.txt"
     sed -n -e '/ > 2001:db8:5e:/d' -e 's/.* > \([0-9a-f:]\{17\}\),.* 2001:db8:100:\([0-9a-f]*\)::10\..*/edge \2 \1/p' "$OUT/edge-ip6.txt" | sort -u
     sed -n 's/^[^ ]* \([0-9a-f:]\{17\}\) > .* > 2001:db8:5e:\([0-9a-f]*\)::.*/\1 \2/p' "$OUT/edge-ip6.txt" | sort | uniq -c | awk '{ print "wire", $2, $3, $1 }'
 }
 # block_records <ISO ts>: "block <node> <action> <ipv4> <subscriber prefix>" in
 # time order, from the current audit file of every node.
 block_records() {
+    rec_since=$1
     for sn in A B ${C:+C}; do
         sv=$(node_vm "$sn")
-        vm "$sv" "cat /var/log/plat/nat64-audit.jsonl" | jq -r --arg n "$sn" --arg t "$1" 'select(."@timestamp" >= $t) | select(."event.action" | test("nat_port_block_(allocate|adopt|release)")) | [."@timestamp", "block", $n, (."event.action" | sub("nat_port_block_"; "")), ."source.nat.ip", (."plat.subscriber.prefix" // "-")] | join(" ")'
+        vm "$sv" "cat /var/log/plat/nat64-audit.jsonl" | jq -r --arg n "$sn" --arg t "$rec_since" 'select(."@timestamp" >= $t) | select(."event.action" | test("nat_port_block_(allocate|adopt|release)")) | [."@timestamp", "block", $n, (."event.action" | sub("nat_port_block_"; "")), ."source.nat.ip", (."plat.subscriber.prefix" // "-")] | join(" ")'
     done | sort | cut -d' ' -f2-
 }
 # predict <file> <subscribers>: "<subscriber> <edge sends to> <owner> ok|lost"
@@ -405,7 +419,8 @@ block_records() {
 # the handover) does not carry them.
 predict() {
     steer_file=$1
-    awk -v ids="$(sub_ids "$2")" '$1 == "mac" { mac[$2] = $3 }
+    steer_subs=$2
+    awk -v ids="$(sub_ids "$steer_subs")" '$1 == "mac" { mac[$2] = $3 }
         $1 == "edge" { edge[$2] = edge[$2] (($3 in mac) ? mac[$3] : "?") }
         $1 == "home" { own[$2] = $3 }
         $1 == "block" && $3 != "release" { split($5, p, ":"); s = p[4]; if (!(s in first)) first[s] = $4; if ($4 == first[s]) own[s] = $2 }
@@ -415,9 +430,10 @@ predict() {
 # held a block of the subscriber at that time, replayed from the complete audit
 # logs. For cases that do not start cold, where the first block is unknown.
 homes_at() {
+    homes_ts=$1
     for sn in A B ${C:+C}; do
         grep -hE '"event.action":"(nat_port_block_(allocate|adopt|release)|service_start)"' "$OUT/audit-$(echo "$sn" | tr ABC abc).jsonl" |
-            jq -r --arg n "$sn" --arg t "$1" 'select(."@timestamp" <= $t) | [."@timestamp", $n, (."event.action" | sub("nat_port_block_"; "")), "\(."source.nat.ip"):\(."plat.nat.port_start")", (."plat.subscriber.prefix" // "-")] | join(" ")' || true
+            jq -r --arg n "$sn" --arg t "$homes_ts" 'select(."@timestamp" <= $t) | [."@timestamp", $n, (."event.action" | sub("nat_port_block_"; "")), "\(."source.nat.ip"):\(."plat.nat.port_start")", (."plat.subscriber.prefix" // "-")] | join(" ")' || true
     done | sort -s -k1,1 | awk '
         $3 == "allocate" || $3 == "adopt" { split($5, p, ":"); node[$4] = $2; who[$4] = p[4] }
         $3 == "release" && node[$4] == $2 { delete node[$4] }
@@ -432,6 +448,7 @@ homes_at() {
 #   cutoff  subscribers that lost more than 90 % of their flows (or had none)
 #   away    number of subscribers the edge sends to a node that is not the owner
 sub_report() {
+    new_file=$1
     bad=0 hurt='' cutoff='' away=0
     while read -r s e o p; do
         r=$(jq -r --arg s "$s" '(.tcp_by_subscriber[$s] // [0, 0]) | "\(.[0])/\(.[1])"' "$OUT/flows.json" 2>/dev/null) || r=
@@ -448,7 +465,7 @@ sub_report() {
                 ;;
         esac
         nc=
-        [ -z "$1" ] || nc=", new connections $(jq -r --arg s "$s" '(.tcp_by_subscriber[$s] // [0, 0])[1]' "$1" 2>/dev/null || true)/2"
+        [ -z "$new_file" ] || nc=", new connections $(jq -r --arg s "$s" '(.tcp_by_subscriber[$s] // [0, 0])[1]' "$new_file" 2>/dev/null || true)/2"
         info "subscriber $s: edge sends to $e, mapping on $o, $w, flows alive $r ($a)$nc"
     done <"$OUT/predicted.txt"
 }
@@ -456,9 +473,10 @@ sub_report() {
 # probe <subscribers>: two new connections per subscriber (JSON on stdout),
 # with forward also a few one-shot UDP exchanges each.
 probe() {
+    probe_subs=$1
     pq=0
-    [ "$STEERING" != forward ] || pq=$1
-    vm "$E" "rm -f /tmp/new.json; ip netns exec cli python3 /opt/plat-test/flows.py client --target $SERVER6 --duration 3 --flows $(($1 * 2)) --udp-pps 0 --cps 0 --dns-qps $pq --sources $1 --out /tmp/new.json; cat /tmp/new.json"
+    [ "$STEERING" != forward ] || pq=$probe_subs
+    vm "$E" "rm -f /tmp/new.json; ip netns exec cli python3 /opt/plat-test/flows.py client --target $SERVER6 --duration 3 --flows $((probe_subs * 2)) --udp-pps 0 --cps 0 --dns-qps $pq --sources $probe_subs --out /tmp/new.json; cat /tmp/new.json"
 }
 # refused <probe.json> <subscribers>: subscribers whose two probe connections
 # did not both establish (all of them when the probe gave no result).
@@ -487,36 +505,41 @@ addresses() {
 }
 # check_one_address <subscribers>: after addresses, exactly one for each.
 check_one_address() {
-    odd=$(awk -v ids="$(sub_ids "$1")" '{ split($1, p, ":"); c[p[4]]++ }
+    addr_subs=$1
+    odd=$(awk -v ids="$(sub_ids "$addr_subs")" '{ split($1, p, ":"); c[p[4]]++ }
         END { n = split(ids, id, " "); for (i = 1; i <= n; i++) if (c[id[i]] != 1) printf "%s(%d) ", id[i], c[id[i]] }' "$OUT/addresses.txt")
-    if [ -z "$odd" ]; then pass "exactly one IPv4 address for each of the $1 subscribers"; else fail "not exactly one IPv4 address for subscriber(count) $odd"; fi
+    if [ -z "$odd" ]; then pass "exactly one IPv4 address for each of the $addr_subs subscribers"; else fail "not exactly one IPv4 address for subscriber(count) $odd"; fi
 }
 
 # steer_snap <label>: steering counters of every node in $OUT/steer-<label>.txt:
 # "<node> <forwarded> <received> <drops: steer_loop> <cluster_fenced> <missteered>".
 steer_snap() {
+    snap_label=$1
     for sn in A B ${C:+C}; do
         sv=$(node_vm "$sn")
-        vm "$sv" "curl -s --max-time 2 127.0.0.1:9464/metrics" >"$OUT/metrics-$1-$sn.txt" 2>/dev/null || true
+        vm "$sv" "$METRICS_CMD" >"$OUT/metrics-$snap_label-$sn.txt" 2>/dev/null || true
         awk -v n="$sn" 'function is(m) { return index($0, m) == 1 }
             is("plat_cluster_steer_forwarded_total") { f += $NF }
             is("plat_cluster_steer_received_total") { r += $NF }
             is("plat_drops_total{") && /reason="steer_loop"/ { l += $NF }
             is("plat_drops_total{") && /reason="cluster_fenced"/ { c += $NF }
             is("plat_drops_total{") && /reason="missteered"/ { m += $NF }
-            END { printf "%s %d %d %d %d %d\n", n, f, r, l, c, m }' "$OUT/metrics-$1-$sn.txt"
-    done >"$OUT/steer-$1.txt"
+            END { printf "%s %d %d %d %d %d\n", n, f, r, l, c, m }' "$OUT/metrics-$snap_label-$sn.txt"
+    done >"$OUT/steer-$snap_label.txt"
 }
 # check_steered <start label, or - for a cold start> <away> <0|1>: takes the end
 # snapshot, reports the counters since the start label and checks that packets
 # were forwarded and received if <away> subscribers needed it. 1: a run in
 # which nobody needed forwarding proves nothing and fails.
 check_steered() {
-    [ "$1" != - ] || : >"$OUT/steer--.txt"
+    from_label=$1
+    misplaced=$2
+    need_fwd=$3
+    [ "$from_label" != - ] || : >"$OUT/steer--.txt"
     steer_snap end
     # A counter below its start value belongs to a restarted platd.
-    awk -v first="$OUT/steer-$1.txt" 'FILENAME == first { for (i = 2; i <= 6; i++) b[$1, i] = $i; next }
-        { for (i = 2; i <= 6; i++) if ($i >= b[$1, i]) $i -= b[$1, i]; print }' "$OUT/steer-$1.txt" "$OUT/steer-end.txt" >"$OUT/steer-delta.txt"
+    awk -v first="$OUT/steer-$from_label.txt" 'FILENAME == first { for (i = 2; i <= 6; i++) b[$1, i] = $i; next }
+        { for (i = 2; i <= 6; i++) if ($i >= b[$1, i]) $i -= b[$1, i]; print }' "$OUT/steer-$from_label.txt" "$OUT/steer-end.txt" >"$OUT/steer-delta.txt"
     fwd=0 rcv=0
     while read -r sn f r l c m; do
         info "node $sn: steered packets forwarded $f, received $r; drops steer_loop $l, cluster_fenced $c, missteered $m"
@@ -524,9 +547,9 @@ check_steered() {
     done <"$OUT/steer-delta.txt"
     if [ "$fwd" -gt 0 ] && [ "$rcv" -eq 0 ]; then
         fail "$fwd packets forwarded, none received: check 'ip -6 route get' of the peer prefix, the plat-steer-* nft rules and the wire lines in $OUT/steer.txt"
-    elif [ "$2" -gt 0 ]; then
-        if [ "$fwd" -gt 0 ]; then pass "packets of $2 misplaced subscriber(s) forwarded ($fwd) and received ($rcv)"; else fail "$2 subscriber(s) reach a node that is not the owner, but nothing was forwarded"; fi
-    elif [ "$3" = 1 ]; then
+    elif [ "$misplaced" -gt 0 ]; then
+        if [ "$fwd" -gt 0 ]; then pass "packets of $misplaced misplaced subscriber(s) forwarded ($fwd) and received ($rcv)"; else fail "$misplaced subscriber(s) reach a node that is not the owner, but nothing was forwarded"; fi
+    elif [ "$need_fwd" = 1 ]; then
         fail "inconclusive: the edge sent every subscriber to its owner, so forwarding was not needed; repeat the run"
     else
         info "the edge sent every subscriber to its owner; forwarded $fwd, received $rcv"
@@ -534,37 +557,41 @@ check_steered() {
 }
 # check_forward <subscribers> <probe.json>: after sub_report, forward mode only.
 check_forward() {
-    if [ -z "$hurt" ]; then pass "forward: 0 of $1 subscribers lost flows"; else fail "forward: flows lost for subscriber(s)$hurt"; fi
+    fwd_subs=$1
+    fwd_probe=$2
+    if [ -z "$hurt" ]; then pass "forward: 0 of $fwd_subs subscribers lost flows"; else fail "forward: flows lost for subscriber(s)$hurt"; fi
     est=$(jq '[.tcp_by_subscriber[][1]] | add // 0' "$OUT/flows.json" 2>/dev/null) || est=0
     req=$(jq '.tcp_requested + .push_requested + .idle_requested' "$OUT/flows.json" 2>/dev/null) || req=-1
     if [ "${est:-0}" -eq "${req:--1}" ]; then pass "forward: all $est flows were established"; else fail "forward: only $est of $req flows were established"; fi
-    cut=$(refused "$2" "$1")
-    if [ -z "$cut" ]; then pass "forward: new connections 2/2 for all $1 subscribers"; else fail "forward: new connections refused for subscriber(s) $cut"; fi
-    ucut=$(udp_refused "$2" "$1")
-    if [ -z "$ucut" ]; then pass "forward: new UDP exchanges work for all $1 subscribers"; else fail "forward: new UDP exchanges unanswered for subscriber(s) $ucut"; fi
+    cut=$(refused "$fwd_probe" "$fwd_subs")
+    if [ -z "$cut" ]; then pass "forward: new connections 2/2 for all $fwd_subs subscribers"; else fail "forward: new connections refused for subscriber(s) $cut"; fi
+    ucut=$(udp_refused "$fwd_probe" "$fwd_subs")
+    if [ -z "$ucut" ]; then pass "forward: new UDP exchanges work for all $fwd_subs subscribers"; else fail "forward: new UDP exchanges unanswered for subscriber(s) $ucut"; fi
 }
 # uploads <subscribers>: full-size uploads of every subscriber, one after the
 # other (forward mode), result in $OUT/uploads.json. The path MTU the client
 # has learnt is forgotten first, as far as the kernel supports it.
 uploads() {
+    up_subs=$1
     vm "$E" "rm -f /tmp/uploads.json; ip netns exec cli ip -6 route flush cache 2>/dev/null
-        ip netns exec cli python3 /opt/plat-test/flows.py upload --target $SERVER6 --sources $1 --probe-size $OVERLAY_MTU --out /tmp/uploads.json; cat /tmp/uploads.json" >"$OUT/uploads.json" || true
+        ip netns exec cli python3 /opt/plat-test/flows.py upload --target $SERVER6 --sources $up_subs --probe-size $OVERLAY_MTU --out /tmp/uploads.json; cat /tmp/uploads.json" >"$OUT/uploads.json" || true
 }
 # check_uploads <subscribers>: after predict and uploads. Every upload must
 # complete. A subscriber the edge sends to the wrong node must get platd's
 # Packet Too Big (MTU $STEER_MTU), and every one must quote the NAT64 address:
 # one that quotes a steering address is useless to the client (RFC-001).
 check_uploads() {
-    if ! jq -e --argjson n "$1" 'length == $n' "$OUT/uploads.json" >/dev/null 2>&1; then
-        fail "uploads: no result for all $1 subscribers"
+    cu_subs=$1
+    if ! jq -e --argjson n "$cu_subs" 'length == $n' "$OUT/uploads.json" >/dev/null 2>&1; then
+        fail "uploads: no result for all $cu_subs subscribers"
         return
     fi
     jq -r 'to_entries[] | "\(.key): TCP \(.value.tcp.got)/\(.value.tcp.sent) bytes in \(.value.tcp.ms) ms, MSS \(.value.tcp.mss_start) -> \(.value.tcp.mss_end), UDP 1500 answered at try \(.value.udp_1500), too big: \(.value.too_big + .value.probe.too_big)"' "$OUT/uploads.json" |
         while IFS= read -r l; do info "upload of subscriber $l"; done
     up=$(jq -r '[to_entries[] | select(.value.tcp.got != .value.tcp.sent) | .key] | join(" ")' "$OUT/uploads.json")
-    if [ -z "$up" ]; then pass "full-size TCP uploads complete for all $1 subscribers"; else fail "TCP uploads incomplete for subscriber(s) $up"; fi
+    if [ -z "$up" ]; then pass "full-size TCP uploads complete for all $cu_subs subscribers"; else fail "TCP uploads incomplete for subscriber(s) $up"; fi
     up=$(jq -r '[to_entries[] | select(.value.udp_1500 == 0) | .key] | join(" ")' "$OUT/uploads.json")
-    if [ -z "$up" ]; then pass "1500-byte UDP arrives for all $1 subscribers"; else fail "1500-byte UDP lost for subscriber(s) $up"; fi
+    if [ -z "$up" ]; then pass "1500-byte UDP arrives for all $cu_subs subscribers"; else fail "1500-byte UDP lost for subscriber(s) $up"; fi
     up=$(jq -r --arg d "$SERVER6" '[.[] | (.too_big, .probe.too_big) | keys[] | split(" ") | select(.[1] != $d) | .[1]] | unique | join(" ")' "$OUT/uploads.json")
     if [ -z "$up" ]; then pass "every Packet Too Big quotes the NAT64 destination"; else fail "Packet Too Big quotes $up instead of $SERVER6"; fi
     mis=$(awk '$2 != "-" && $3 != "-" && $2 != $3 { printf "%s%s", (n++ ? " " : ""), $1 }' "$OUT/predicted.txt")
@@ -580,11 +607,12 @@ subs_mark() {
     T_MAP=$(iso_now "$E")
 }
 check_subs() {
+    subs_from=$1
     homes_at "$T_MAP" >>"$OUT/steer.txt"
     predict "$OUT/steer.txt" 8 >"$OUT/predicted.txt"
     sub_report ""
     if [ "$STEERING" = forward ]; then
-        check_steered "$1" "$away" 0
+        check_steered "$subs_from" "$away" 0
     else
         info "$STEERING: edge choice and owner explain $((8 - bad)) of 8 results"
     fi
@@ -718,13 +746,16 @@ exit
 EOF
 }
 install_frr() {
-    limactl copy "$2" "$1:/tmp/frr.conf"
-    vm "$1" "install -m 0640 -o frr -g frr /tmp/frr.conf /etc/frr/frr.conf && { systemctl reset-failed frr 2>/dev/null; systemctl restart frr; }"
+    frr_vm=$1
+    frr_file=$2
+    limactl copy "$frr_file" "$frr_vm:/tmp/frr.conf"
+    vm "$frr_vm" "install -m 0640 -o frr -g frr /tmp/frr.conf /etc/frr/frr.conf && { systemctl reset-failed frr 2>/dev/null; systemctl restart frr; }"
 }
 # install_peer_cert <vm>: the peer certificate and key copied to /tmp. The key
 # does not stay there, whether or not the installation works (SEC-006).
 install_peer_cert() {
-    vm "$1" "trap 'rm -f /tmp/cluster.key' EXIT
+    cert_vm=$1
+    vm "$cert_vm" "trap 'rm -f /tmp/cluster.key' EXIT
         install -m 0644 /tmp/cluster.crt /etc/plat/tls/cluster.crt && install -m 0640 -o root -g plat /tmp/cluster.key /etc/plat/tls/cluster.key"
 }
 # install_config <vm> <file>: root:plat 0640 as in the README.
