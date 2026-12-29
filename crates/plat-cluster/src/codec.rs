@@ -316,6 +316,12 @@ pub enum Msg {
     },
     /// Member to every voter: whether every slice it backs up in the view
     /// `epoch` is in sync (failback waits for it).
+    ///
+    /// Between data members, a live sender uses it for subscriber homes
+    /// (POAM-017 (b)): `in_sync = false` asks whether the sender has all
+    /// homes of the receiver, `true`, sent behind the last home, confirms
+    /// that the receiver has all homes of the sender. Membership ignores
+    /// both, so versions that do not know this use interoperate.
     SyncStatus {
         epoch: u64,
         in_sync: bool,

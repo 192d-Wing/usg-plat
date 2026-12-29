@@ -6,6 +6,7 @@ mod metrics;
 #[cfg(feature = "tls")]
 mod mgmt;
 mod run;
+mod steer_guard;
 #[cfg(all(test, feature = "tls"))]
 mod test_pki;
 #[cfg(feature = "tls")]
@@ -19,6 +20,7 @@ use std::process::ExitCode;
 
 use clap::{Parser, Subcommand};
 use plat_common::Config;
+use plat_common::config::SteeringMode;
 
 #[derive(Parser, Debug)]
 #[command(version, about)]
@@ -165,8 +167,30 @@ fn render_env(cfg: &Config, owned: &[u32], fips: bool) -> Result<String, String>
         join(plat_cluster::cover(&plat_cluster::pool_addrs(&cfg.nat64.pool)).iter().map(ToString::to_string).collect())
     );
     // POAM-024: pool-sourced IPv4 is admitted only on these interfaces.
-    let _ = writeln!(o, "PLAT_CROSS_NODE_HAIRPIN={}", u8::from(cfg.translation.cross_node_hairpin));
-    let _ = writeln!(o, "PLAT_CLUSTER_IFACES={}", cfg.translation.cluster_interfaces.join(" "));
+    // POAM-017 (b): so are steered packets, whatever `steering.mode` is (a
+    // node accepts them as soon as it has a prefix). Interfaces listed with
+    // neither in effect (steer_prefix with HA off) are not handed out.
+    //
+    // COMPLIANCE MAPPING:
+    // - NIST 800-53: SC-7(5), AC-4, CM-6
+    let hairpin = cfg.translation.cross_node_hairpin;
+    let own_steer = cfg.cluster.steer_prefix_of(cfg.node.id);
+    let steers = cfg.cluster.steer_prefixes().next().is_some();
+    let ifaces = if hairpin || steers { cfg.translation.cluster_interfaces.join(" ") } else { String::new() };
+    let _ = writeln!(o, "PLAT_CROSS_NODE_HAIRPIN={}", u8::from(hairpin));
+    let _ = writeln!(o, "PLAT_CLUSTER_IFACES={ifaces}");
+    let _ = writeln!(o, "PLAT_STEER_PREFIX={}", own_steer.map(|p| p.to_string()).unwrap_or_default());
+    let _ = writeln!(
+        o,
+        "PLAT_STEER_PEERS={}",
+        join(cfg.cluster.steer_prefixes().filter(|&(id, _)| id != cfg.node.id).map(|(_, p)| p.to_string()).collect())
+    );
+    // Host checks that matter only while this node forwards. Not in the rules.
+    let forwards = cfg.cluster.ha_enabled() && cfg.cluster.steering_mode() == SteeringMode::Forward;
+    let _ = writeln!(o, "PLAT_STEER_FORWARD={}", u8::from(forwards));
+    // The largest packet `forward` sends to a peer (RFC-001); the route MTU
+    // to the peers' steering prefixes is compared with it.
+    let _ = writeln!(o, "PLAT_IPV6_MTU={}", cfg.translation.ipv6_mtu);
     // SC-5 (POAM-021): memory this config needs with this host's workers.
     let req = plat_common::memory::required_bytes(cfg, plat_common::memory::worker_count(cfg));
     let _ = writeln!(o, "PLAT_MEMORY_REQUIRED_BYTES={req}");
@@ -711,7 +735,8 @@ mod tests {
                 "PLAT_IF=plat0\nPLAT_NODE_ID=0\nPLAT_NAT64_PREFIX=64:ff9b:1::/96\n\
              PLAT_CLIENT_PREFIXES=2001:db8:100::/40\nPLAT_OWNED_POOL=192.0.2.0/24\nPLAT_FIPS=1\nPLAT_MGMT_TLS=0\n\
              PLAT_CLUSTER_HA=0\nPLAT_POOL_ALL=192.0.2.0/24\n\
-             PLAT_CROSS_NODE_HAIRPIN=0\nPLAT_CLUSTER_IFACES=\n\
+             PLAT_CROSS_NODE_HAIRPIN=0\nPLAT_CLUSTER_IFACES=\nPLAT_STEER_PREFIX=\nPLAT_STEER_PEERS=\nPLAT_STEER_FORWARD=0\n\
+             PLAT_IPV6_MTU=1500\n\
              PLAT_MEMORY_REQUIRED_BYTES={}\nPLAT_XDP=0\nPLAT_XDP_IFACES=\nPLAT_XDP_MAP_BYTES=0\n",
                 plat_common::memory::required_bytes(&cfg, plat_common::memory::worker_count(&cfg))
             )
@@ -721,7 +746,8 @@ mod tests {
         let s = render_env(&cfg, &plat_cluster::owned(&cfg), false).unwrap();
         assert!(s.contains("PLAT_OWNED_POOL=192.0.2.128/25\n"), "{s}");
         assert!(
-            s.contains("PLAT_FIPS=0\nPLAT_MGMT_TLS=0\nPLAT_CLUSTER_HA=0\nPLAT_POOL_ALL=192.0.2.0/24\nPLAT_CROSS_NODE_HAIRPIN=0\nPLAT_CLUSTER_IFACES=\nPLAT_MEMORY_REQUIRED_BYTES="),
+            s.contains("PLAT_FIPS=0\nPLAT_MGMT_TLS=0\nPLAT_CLUSTER_HA=0\nPLAT_POOL_ALL=192.0.2.0/24\nPLAT_CROSS_NODE_HAIRPIN=0\nPLAT_CLUSTER_IFACES=\nPLAT_STEER_PREFIX=\nPLAT_STEER_PEERS=\nPLAT_STEER_FORWARD=0\n\
+             PLAT_IPV6_MTU=1500\nPLAT_MEMORY_REQUIRED_BYTES="),
             "{s}"
         );
         // Nothing shell-special reaches the script.
@@ -729,6 +755,51 @@ mod tests {
             let cfg = example(&[("interface = \"plat0\"", &format!("interface = \"{bad}\""))]);
             assert!(render_env(&cfg, &plat_cluster::owned(&cfg), true).is_err(), "{bad}");
         }
+    }
+
+    /// The steering keys do not depend on the mode (upgrade step 2), except
+    /// the one that says whether this node forwards, and
+    /// nothing is handed out for a steering prefix without HA.
+    #[test]
+    fn check_config_env_steering() {
+        let keys = |cfg: &Config| -> Vec<String> {
+            let s = render_env(cfg, &[0xc000_0200], false).unwrap();
+            s.lines()
+                .filter(|l| l.contains("_STEER_") || l.contains("_IFACES=") || l.contains("_HAIRPIN"))
+                .map(str::to_string)
+                .collect()
+        };
+        let want = [
+            "PLAT_CROSS_NODE_HAIRPIN=0",
+            "PLAT_CLUSTER_IFACES=eth1 bond0.20",
+            "PLAT_STEER_PREFIX=2001:db8:5e:1::/96",
+            "PLAT_STEER_PEERS=2001:db8:5e:2::/96 2001:db8:5e:3::/96",
+            "PLAT_STEER_FORWARD=0",
+            "PLAT_XDP_IFACES=",
+        ];
+        for mode in ["count", "drop", "forward"] {
+            let mut want = want;
+            if mode == "forward" {
+                want[4] = "PLAT_STEER_FORWARD=1";
+            }
+            assert_eq!(keys(&steer_guard::tests::cfg(mode)), want, "{mode}");
+        }
+        let mut c = steer_guard::tests::cfg("drop");
+        c.node.id = 1;
+        assert!(keys(&c).contains(&"PLAT_STEER_PEERS=2001:db8:5e:1::/96 2001:db8:5e:3::/96".to_string()));
+        // HA off: the prefixes have no effect, so the interfaces have no use.
+        c.cluster.ha = None;
+        assert_eq!(
+            keys(&c),
+            [
+                "PLAT_CROSS_NODE_HAIRPIN=0",
+                "PLAT_CLUSTER_IFACES=",
+                "PLAT_STEER_PREFIX=",
+                "PLAT_STEER_PEERS=",
+                "PLAT_STEER_FORWARD=0",
+                "PLAT_XDP_IFACES="
+            ]
+        );
     }
 
     /// L12: a final partial line is an unverified (truncated) tail: exit 1

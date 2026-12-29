@@ -82,6 +82,12 @@ pub fn digest_input(cfg: &Config) -> DigestInput {
         heartbeat_ms: ha.map_or(0, |h| u32::try_from(h.heartbeat_ms).unwrap_or(u32::MAX)),
         drift_margin_pct: ha.map_or(0, |h| h.drift_margin_pct),
         // cluster_interfaces is node-local (names differ per host): not hashed.
+        // Nor are `steering.mode` and the members' `steer_prefix` (CM-6): they
+        // change one node at a time, and a digest that differs refuses the
+        // peer, so hashing them would need a cluster-wide stop. Every member
+        // must still agree on every prefix; each logs mode and prefixes at
+        // start (`steer_guard::describe`) and exports
+        // `plat_cluster_steering_mode`, to be compared between nodes.
         cross_node_hairpin: cfg.translation.cross_node_hairpin,
         aggregate_prefix_len: cfg.nat64.aggregate_prefix_len,
         max_subscribers_per_aggregate: cfg.nat64.max_subscribers_per_aggregate,

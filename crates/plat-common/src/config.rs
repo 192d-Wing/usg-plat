@@ -80,6 +80,12 @@ fn overlaps4(p: &Ipv4Cidr, net: u32, len: u8) -> bool {
     p.network() & m == net & m
 }
 
+/// True if the two prefixes share any address.
+fn overlaps6(a: &Ipv6Cidr, b: &Ipv6Cidr) -> bool {
+    let m = Ipv6Cidr::mask_of(a.prefix_len().min(b.prefix_len()));
+    a.network() & m == b.network() & m
+}
+
 fn invalid<T>(msg: impl Into<String>) -> Result<T, ConfigError> {
     Err(ConfigError::Invalid(msg.into()))
 }
@@ -178,6 +184,21 @@ impl ClusterConfig {
         self.steering.mode.unwrap_or(if self.ha_enabled() { SteeringMode::Drop } else { SteeringMode::Count })
     }
 
+    /// Steering prefix of member `id`, or `None` when it has none or HA is
+    /// off (without HA the setting is accepted but has no effect).
+    pub fn steer_prefix_of(&self, id: u16) -> Option<Ipv6Cidr> {
+        self.steer_prefixes().find(|&(m, _)| m == id).map(|(_, p)| p)
+    }
+
+    /// `(member id, steering prefix)` of every member that has one, in list
+    /// order; empty when HA is off. Independent of `steering.mode`: a member
+    /// accepts steered packets as soon as it has a prefix, so nodes can
+    /// change to `forward` one at a time.
+    pub fn steer_prefixes(&self) -> impl Iterator<Item = (u16, Ipv6Cidr)> + '_ {
+        let members = if self.ha_enabled() { self.members.as_slice() } else { &[] };
+        members.iter().filter_map(|m| m.steer_prefix.map(|p| (m.id, p)))
+    }
+
     /// Automatic failover in effect. Off without HA. With HA: the configured
     /// value, else on when a quorum can be formed without the failed node
     /// (three or more members, or two members plus a witness).
@@ -260,10 +281,16 @@ pub struct ClusterMember {
     /// Rendezvous weight, 1..=100.
     #[serde(default = "d_weight")]
     pub weight: u16,
-    /// IPv6 address for mis-steer forwarding (`steering.mode = "forward"`,
-    /// phase 2; rejected until then).
+    /// Steering prefix, always a /96 routed to this member over the cluster
+    /// network. A node that receives a packet of a subscriber homed on this
+    /// member replaces the NAT64 prefix of the destination with it. Required
+    /// on every member with `steering.mode = "forward"`; valid with any
+    /// other mode, so it can be rolled out first. Not in the config digest.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - RFC 6052 §2.2 - /96 form, u-octet zero
     #[serde(default)]
-    pub steer_addr: Option<std::net::Ipv6Addr>,
+    pub steer_prefix: Option<Ipv6Cidr>,
 }
 
 fn d_weight() -> u16 {
@@ -469,7 +496,7 @@ impl HaConfig {
     }
 }
 
-/// What to do with a new subscriber homed on another node.
+/// What to do with traffic of a subscriber homed on another node.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SteeringMode {
@@ -477,7 +504,9 @@ pub enum SteeringMode {
     Count,
     /// Count and drop (`missteered`).
     Drop,
-    /// Forward to the owner (phase 2; rejected by validation).
+    /// Forward to the owner through its `steer_prefix`. Needs HA, a
+    /// `steer_prefix` on every member, `translation.cluster_interfaces` and
+    /// `nat64.paired_pooling = true`.
     Forward,
 }
 
@@ -506,6 +535,11 @@ pub struct TranslationConfig {
     pub nat64_prefix: Ipv6Cidr,
     /// IPv6 source prefixes allowed to use the translator (CLAT/customer space).
     pub client_prefixes: Vec<Ipv6Cidr>,
+    /// Largest IPv6 packet this node sends: IPv4 packets whose translation
+    /// is longer are fragmented or answered with Fragmentation Needed. With
+    /// `steering.mode = "forward"` it also limits the packets sent on to
+    /// another member (longer ones get Packet Too Big), so it must not
+    /// exceed the MTU of the path between the members.
     #[serde(default = "default_mtu")]
     pub ipv6_mtu: u16,
     #[serde(default = "default_mtu")]
@@ -573,7 +607,8 @@ pub struct TranslationConfig {
     /// Destination Unreachable, Packet Too Big, Parameter Problem). Unset:
     /// the synthesized destination of the packet the error is about, so a
     /// traceroute hop shows the IPv4 destination's mapped address. Must not
-    /// be inside a client prefix or the NAT64 prefix.
+    /// be inside a client prefix, the NAT64 prefix or a member's
+    /// `steer_prefix`.
     ///
     /// COMPLIANCE MAPPING:
     /// - RFC 4443 §2.2 - errors sourced from an address of the translator
@@ -593,8 +628,11 @@ pub struct TranslationConfig {
     ///   the cluster-internal network (POAM-024)
     #[serde(default)]
     pub cross_node_hairpin: bool,
-    /// Interfaces on which pool-sourced IPv4 from peer nodes may arrive
-    /// (required, at most 16, when `cross_node_hairpin` is on).
+    /// Cluster-internal interfaces (at most 16): the only ones on which
+    /// pool-sourced IPv4 (`cross_node_hairpin`) and steered IPv6
+    /// (`cluster.members.steer_prefix`) from peer nodes may arrive. Required
+    /// with `cross_node_hairpin` or `steering.mode = "forward"`; refused
+    /// when neither `cross_node_hairpin` nor a `steer_prefix` is set.
     #[serde(default)]
     pub cluster_interfaces: Vec<String>,
     #[serde(default)]
@@ -744,6 +782,9 @@ pub struct Nat64Config {
     #[serde(default = "d_sub_len")]
     pub subscriber_prefix_len: u8,
     /// RFC 4787 REQ-2: keep every block of a subscriber on one IPv4 address.
+    /// Required (`true`) with `steering.mode = "forward"`. In the config
+    /// digest: a cluster changes it on all members together, before the
+    /// first one uses `forward`.
     #[serde(default = "d_true")]
     pub paired_pooling: bool,
     #[serde(default = "d_filtering")]
@@ -1844,9 +1885,7 @@ impl Config {
             if c.prefix_len() < 16 {
                 return invalid(format!("translation.client_prefixes entry {c} is shorter than /16"));
             }
-            let common = c.prefix_len().min(t.nat64_prefix.prefix_len());
-            let m = Ipv6Cidr::mask_of(common);
-            if c.network() & m == t.nat64_prefix.network() & m {
+            if overlaps6(c, &t.nat64_prefix) {
                 return invalid(format!("translation.client_prefixes entry {c} overlaps nat64_prefix"));
             }
         }
@@ -1874,8 +1913,12 @@ impl Config {
         if t.cross_node_hairpin && t.cluster_interfaces.is_empty() {
             return invalid("translation.cross_node_hairpin requires translation.cluster_interfaces");
         }
-        if !t.cross_node_hairpin && !t.cluster_interfaces.is_empty() {
-            return invalid("translation.cluster_interfaces is only valid with cross_node_hairpin = true");
+        let steers = self.cluster.members.iter().any(|m| m.steer_prefix.is_some());
+        if !t.cross_node_hairpin && !steers && !t.cluster_interfaces.is_empty() {
+            return invalid(
+                "translation.cluster_interfaces is only valid with cross_node_hairpin = true \
+                 or a cluster.members.steer_prefix",
+            );
         }
         if t.cluster_interfaces.len() > 16 {
             return invalid("translation.cluster_interfaces must list at most 16 interfaces");
@@ -2203,6 +2246,62 @@ impl Config {
         Ok(())
     }
 
+    /// One member's steering prefix (uniqueness is checked by the caller).
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: CM-6 (Configuration Settings)
+    /// - NIST 800-53: SC-7 - disjoint from the NAT64 prefix (a destination is
+    ///   either steered or not) and from every client prefix (a steering
+    ///   address is never a client)
+    /// - NIST 800-53: CP-10, SC-7 - contains no address the cluster itself
+    ///   uses: the owner's host routes the whole prefix into the TUN, which
+    ///   would cut off its peer channel
+    /// - RFC 6052 §2.2 - /96, bits 64-71 zero
+    /// - RFC 6052 §3.1 - the Well-Known Prefix must not stand for non-global
+    ///   IPv4 addresses, which a steered packet may carry. This project also
+    ///   refuses it because it cannot be specific to one member
+    /// - RFC 4443 §2.2 - ICMPv6 errors to clients never come from a steering
+    ///   address
+    fn check_steer_prefix(&self, p: &Ipv6Cidr) -> Result<(), ConfigError> {
+        let t = &self.translation;
+        let at = "cluster.members.steer_prefix";
+        if p.prefix_len() != 96 {
+            return invalid(format!("{at} {p} must be a /96"));
+        }
+        if (p.network() >> 56) & 0xff != 0 {
+            return invalid(format!("{at} {p} bits 64-71 (u-octet) must be zero"));
+        }
+        let a = std::net::Ipv6Addr::from(p.network());
+        if a.is_unspecified() || a.is_multicast() || a.is_unicast_link_local() || a.to_ipv4_mapped().is_some() {
+            return invalid(format!("{at} {p} must be a routable unicast prefix"));
+        }
+        if p.network() == WKP {
+            return invalid(format!("{at} {p} must not be the Well-Known Prefix"));
+        }
+        if overlaps6(p, &t.nat64_prefix) {
+            return invalid(format!("{at} {p} overlaps translation.nat64_prefix"));
+        }
+        if let Some(c) = t.client_prefixes.iter().find(|c| overlaps6(p, c)) {
+            return invalid(format!("{at} {p} overlaps translation.client_prefixes entry {c}"));
+        }
+        let has = |a: std::net::IpAddr| matches!(a, std::net::IpAddr::V6(a) if p.contains(u128::from(a)));
+        if let Some(m) = self.cluster.members.iter().find(|m| has(m.peer_addr.ip())) {
+            return invalid(format!("{at} {p} contains the peer_addr {} of member id {}", m.peer_addr, m.id));
+        }
+        if let Some(h) = &self.cluster.ha {
+            if has(h.listen.ip()) {
+                return invalid(format!("{at} {p} contains cluster.ha.listen {}", h.listen));
+            }
+            if let Some(w) = h.witness.as_ref().filter(|w| has(w.addr.ip())) {
+                return invalid(format!("{at} {p} contains cluster.ha.witness.addr {}", w.addr));
+            }
+        }
+        if let Some(a) = t.icmp_source_v6.filter(|a| has((*a).into())) {
+            return invalid(format!("{at} {p} contains translation.icmp_source_v6 {a}"));
+        }
+        Ok(())
+    }
+
     /// Partition, member list, HA and steering rules.
     ///
     /// COMPLIANCE MAPPING:
@@ -2260,10 +2359,8 @@ impl Config {
                 if !(1..=100).contains(&m.weight) {
                     return invalid("cluster.members.weight must be 1..=100");
                 }
-                if m.steer_addr.is_some() && c.steering_mode() != SteeringMode::Forward {
-                    return invalid(
-                        "cluster.members.steer_addr is only valid with cluster.steering.mode = \"forward\"",
-                    );
+                if let Some(p) = &m.steer_prefix {
+                    self.check_steer_prefix(p)?;
                 }
                 for o in &c.members[..i] {
                     if o.name == m.name {
@@ -2275,6 +2372,12 @@ impl Config {
                     if o.peer_addr == m.peer_addr {
                         return invalid(format!("cluster.members peer_addr {} is listed twice", m.peer_addr));
                     }
+                    // All are /96, so distinct means disjoint.
+                    if let Some(p) = m.steer_prefix
+                        && o.steer_prefix == Some(p)
+                    {
+                        return invalid(format!("cluster.members steer_prefix {p} is listed twice"));
+                    }
                 }
             }
             match c.members.iter().find(|m| m.id == self.node.id) {
@@ -2283,8 +2386,33 @@ impl Config {
             }
         }
 
-        if c.steering.mode == Some(SteeringMode::Forward) {
-            return invalid("cluster.steering.mode = \"forward\" is not supported yet (use \"drop\" or \"count\")");
+        // COMPLIANCE MAPPING:
+        // - NIST 800-53: CM-6 - `forward` only when every member has a prefix
+        //   and so can be named as a target (routes to it are the operator's)
+        // - RFC 4787 REQ-1, RFC 6888 REQ-2 - and only with paired pooling:
+        //   with blocks in two slices, a subscriber stays known on a node
+        //   that gave one of them up, and flows of the moved block would get
+        //   a new mapping there while the owner still holds the old one
+        // - NIST 800-53: SC-7(5), AC-4 - and only over named cluster interfaces
+        if c.steering_mode() == SteeringMode::Forward {
+            if !c.ha_enabled() {
+                return invalid("cluster.steering.mode = \"forward\" requires [cluster.ha] enabled = true");
+            }
+            if let Some(m) = c.members.iter().find(|m| m.steer_prefix.is_none()) {
+                return invalid(format!(
+                    "cluster.steering.mode = \"forward\" requires steer_prefix on every member; id {} has none",
+                    m.id
+                ));
+            }
+            if self.translation.cluster_interfaces.is_empty() {
+                return invalid("cluster.steering.mode = \"forward\" requires translation.cluster_interfaces");
+            }
+            if !n.paired_pooling {
+                return invalid(
+                    "cluster.steering.mode = \"forward\" requires nat64.paired_pooling = true \
+                     (part of the config digest: change it on every member first)",
+                );
+            }
         }
 
         let Some(h) = c.ha_active() else {

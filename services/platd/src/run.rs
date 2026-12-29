@@ -259,6 +259,16 @@ pub fn run(cfg: Config) -> ExitCode {
         tracing::error!("{e}");
         return ExitCode::FAILURE;
     }
+    // SC-7(5), AC-4 (POAM-017 (b)): packets are accepted at the steering
+    // prefix, or forwarded to a peer's, only behind the host rules that
+    // confine them to the cluster interfaces.
+    if let Err(e) = crate::steer_guard::check(&cfg, std::path::Path::new(crate::hairpin_guard::SNAPSHOT)) {
+        tracing::error!("{e}");
+        return ExitCode::FAILURE;
+    }
+    if let Some(l) = crate::steer_guard::describe(&cfg) {
+        tracing::info!("{l}");
+    }
     // SC-5, CP-10 (POAM-021): refuse a config that cannot fit the cgroup
     // memory.max or 90 % of RAM, rather than be OOM-killed under load.
     if let Err(e) = memory_gate(&cfg, n) {
@@ -656,7 +666,7 @@ mod tests {
         let with_tls = start_cfg(tls_dir.path(), mgmt_tls);
         assert!(with_tls.uses_tls() && !plain.uses_tls());
 
-        let _serial = crate::test_pki::FIPS_HOOK.lock();
+        let _serial = crate::test_pki::FIPS_HOOK.write();
         plat_tls::fips::force_inactive_for_tests(true);
         let refused_plain = run(plain.clone());
         let refused_tls = run(with_tls.clone());
@@ -685,7 +695,7 @@ mod tests {
     fn service_start_records_fips_state() {
         let dir = crate::test_pki::TempDir::new("fips-start");
         let cfg = start_cfg(dir.path(), "# [management.tls]");
-        let serial = crate::test_pki::FIPS_HOOK.lock();
+        let serial = crate::test_pki::FIPS_HOOK.read();
         assert_eq!(run(cfg), ExitCode::FAILURE, "no TUN device in tests");
         drop(serial);
         let text = std::fs::read_to_string(dir.path().join("audit.jsonl")).unwrap();

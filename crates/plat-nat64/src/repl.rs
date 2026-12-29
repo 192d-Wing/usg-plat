@@ -788,6 +788,38 @@ pub struct Home {
     pub slice: SliceId,
 }
 
+/// A loop at this entry must go on this long before it is healed.
+const LOOP_HEAL_MS: u32 = 10_000;
+/// Loops further apart than this belong to different runs (TCP SYN
+/// retransmissions at 1, 2, 4 and 8 s stay in one).
+const LOOP_GAP_MS: u32 = 10_000;
+
+/// A directory entry: the home, and the current run of steered packets that
+/// looped on it (coarse engine ms, wrapping; `loop_first` 0: none).
+#[derive(Debug, Clone, Copy)]
+struct DirEntry {
+    home: Home,
+    /// The owner of the home slice when it is not `home.node` and that
+    /// member was at its cap when the entry was last used ([`NO_NODE`]:
+    /// none). The entry still counts for `home.node`.
+    owner: MemberId,
+    loop_first: u32,
+    loop_last: u32,
+}
+
+/// [`DirEntry::owner`]: none.
+const NO_NODE: MemberId = MemberId::MAX;
+
+// The owner and the loop stamps fit the padding of the entry (`u128` key alignment), so
+// `plat_common::memory` is unchanged.
+const _: () = assert!(size_of::<(u128, DirEntry)>() == size_of::<(u128, Home)>());
+
+impl DirEntry {
+    fn new(home: Home) -> Self {
+        Self { home, owner: NO_NODE, loop_first: 0, loop_last: 0 }
+    }
+}
+
 /// Cluster subscriber directory: `sub → home` for subscribers homed on
 /// other members. Its own shard set (a leaf in the lock order, after every
 /// engine shard).
@@ -799,7 +831,7 @@ pub struct Home {
 ///   node; a mis-steered one is detected (`cluster.steering.mode`)
 #[derive(Debug)]
 pub struct Directory {
-    map: Sharded<u128, Home>,
+    map: Sharded<u128, DirEntry>,
     per_member: Box<[AtomicU32]>,
     cap_per_member: u32,
     refused: AtomicU64,
@@ -824,8 +856,8 @@ impl Directory {
         };
         let mut g = self.map.lock(&sub);
         match g.get_mut(&sub) {
-            Some(old) if old.node == h.node => {
-                old.slice = h.slice;
+            Some(old) if old.home.node == h.node => {
+                *old = DirEntry::new(h);
                 true
             }
             Some(old) => {
@@ -833,11 +865,11 @@ impl Directory {
                     self.refused.fetch_add(1, Ordering::Relaxed);
                     return false;
                 }
-                if let Some(c) = self.per_member.get(usize::from(old.node)) {
+                if let Some(c) = self.per_member.get(usize::from(old.home.node)) {
                     c.fetch_sub(1, Ordering::Relaxed);
                 }
                 cnt.fetch_add(1, Ordering::Relaxed);
-                *old = h;
+                *old = DirEntry::new(h);
                 true
             }
             None => {
@@ -846,18 +878,24 @@ impl Directory {
                     return false;
                 }
                 cnt.fetch_add(1, Ordering::Relaxed);
-                g.insert(sub, h);
+                g.insert(sub, DirEntry::new(h));
                 true
             }
         }
     }
 
-    /// Removes `sub` if it is homed on `node`.
+    /// Removes `sub` if it is homed on `node`, or if `node` owned its home
+    /// slice when the entry was last used and could not be recorded at its
+    /// cap.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: SC-24 - a stale home can be healed by the member its
+    ///   packets are sent to, also when that member is at its cap
     pub fn remove(&self, sub: u128, node: MemberId) -> bool {
         let mut g = self.map.lock(&sub);
-        if g.get(&sub).is_some_and(|h| h.node == node) {
+        if let Some(e) = g.get(&sub).copied().filter(|e| e.home.node == node || (e.owner == node && node != NO_NODE)) {
             g.remove(&sub);
-            if let Some(c) = self.per_member.get(usize::from(node)) {
+            if let Some(c) = self.per_member.get(usize::from(e.home.node)) {
                 c.fetch_sub(1, Ordering::Relaxed);
             }
             return true;
@@ -868,7 +906,63 @@ impl Directory {
     /// One shard lock; called only when a subscriber is created.
     #[inline]
     pub fn home_of(&self, sub: u128) -> Option<Home> {
-        self.map.lock(&sub).get(&sub).copied()
+        self.map.lock(&sub).get(&sub).map(|e| e.home)
+    }
+
+    /// The home slice of `sub` and that slice's owner in the current view
+    /// (`owner_of`), so a view change re-targets every entry at once. An
+    /// entry whose recorded member is no longer the owner is corrected in
+    /// place (cold), so the owner's `SubGone` still removes it. At the
+    /// owner's cap the entry stays charged to the recorded member (SC-5) and
+    /// notes the owner beside it. One shard lock.
+    pub(crate) fn resolve(
+        &self,
+        sub: u128,
+        owner_of: impl Fn(SliceId) -> Option<MemberId>,
+    ) -> Option<(SliceId, Option<MemberId>)> {
+        let mut g = self.map.lock(&sub);
+        let e = g.get_mut(&sub)?;
+        let owner = owner_of(e.home.slice);
+        e.owner = NO_NODE;
+        if let Some(o) = owner
+            && o != e.home.node
+            && let Some(new) = self.per_member.get(usize::from(o))
+        {
+            if new.load(Ordering::Relaxed) < self.cap_per_member {
+                if let Some(old) = self.per_member.get(usize::from(e.home.node)) {
+                    old.fetch_sub(1, Ordering::Relaxed);
+                }
+                new.fetch_add(1, Ordering::Relaxed);
+                e.home.node = o;
+            } else {
+                e.owner = o;
+            }
+        }
+        Some((e.home.slice, owner))
+    }
+
+    /// Notes a steered packet that looped on `sub`'s entry at engine time
+    /// `now_ms`. True once loops went on for 10 s without a gap of more
+    /// than 10 s, and for every further loop of the run until
+    /// [`Directory::loop_reported`] ends it. Any update of the entry starts
+    /// over.
+    pub(crate) fn loop_persists(&self, sub: u128, now_ms: u64) -> bool {
+        let mut g = self.map.lock(&sub);
+        let Some(e) = g.get_mut(&sub) else { return false };
+        let now = (now_ms as u32).max(1);
+        if e.loop_first == 0 || now.wrapping_sub(e.loop_last) > LOOP_GAP_MS {
+            e.loop_first = now;
+        }
+        e.loop_last = now;
+        now.wrapping_sub(e.loop_first) >= LOOP_HEAL_MS
+    }
+
+    /// The loop at `sub`'s entry was reported: the run ends, so the next
+    /// report is at least 10 s away.
+    pub(crate) fn loop_reported(&self, sub: u128) {
+        if let Some(e) = self.map.lock(&sub).get_mut(&sub) {
+            e.loop_first = 0;
+        }
     }
 
     /// Re-homes every subscriber of `slice` to `node` (after a takeover);
@@ -878,8 +972,11 @@ impl Directory {
         let mut n = 0;
         for i in 0..self.map.shard_count() {
             let mut g = self.map.lock_index(i);
-            g.retain(|_, h| {
-                if h.slice != slice || h.node == node {
+            g.retain(|_, e| {
+                let h = &mut e.home;
+                // An entry naming this node itself exists only in steering
+                // mode `forward` (a slice it gave up with no new owner).
+                if h.slice != slice || (h.node == node && node != except) {
                     return true;
                 }
                 n += 1;
@@ -893,6 +990,7 @@ impl Directory {
                     c.fetch_add(1, Ordering::Relaxed);
                 }
                 h.node = node;
+                e.owner = NO_NODE;
                 true
             });
         }
@@ -904,8 +1002,8 @@ impl Directory {
         let mut n = 0;
         for i in 0..self.map.shard_count() {
             let mut g = self.map.lock_index(i);
-            g.retain(|_, h| {
-                let keep = h.node != node;
+            g.retain(|_, e| {
+                let keep = e.home.node != node;
                 n += usize::from(!keep);
                 keep
             });
@@ -1778,6 +1876,62 @@ mod tests {
         assert!(!d.remove(2, 2));
         assert!(d.remove(2, 1));
         assert!(d.is_empty());
+    }
+
+    /// The entry follows the slice's owner, and so does its cap count.
+    #[test]
+    fn directory_resolves_through_the_view() {
+        let d = Directory::new(4, 1);
+        assert_eq!(d.resolve(1, |_| Some(2)), None);
+        assert!(d.insert(1, Home { node: 1, slice: 7 }));
+        assert_eq!(d.resolve(1, |_| None), Some((7, None)));
+        assert_eq!(d.home_of(1), Some(Home { node: 1, slice: 7 }));
+        assert_eq!(d.resolve(1, |s| (s == 7).then_some(2)), Some((7, Some(2))));
+        assert_eq!(d.home_of(1), Some(Home { node: 2, slice: 7 }));
+        assert!(d.insert(3, Home { node: 1, slice: 0 }), "member 1 is below its cap again");
+        // Member 2 is at its cap: resolved, not re-recorded.
+        assert_eq!(d.resolve(3, |_| Some(2)), Some((0, Some(2))));
+        assert_eq!(d.home_of(3), Some(Home { node: 1, slice: 0 }));
+        // It can still withdraw the entry (SEC-004), a member that does not
+        // own the slice cannot, nor one that no longer does.
+        assert!(!d.remove(3, 5) && !d.remove(3, NO_NODE));
+        assert_eq!(d.resolve(3, |_| Some(1)), Some((0, Some(1))));
+        assert!(!d.remove(3, 2));
+        assert_eq!(d.resolve(3, |_| Some(2)), Some((0, Some(2))));
+        assert!(d.remove(3, 2));
+        assert_eq!(d.len(), 1, "charged to member 1, and released there");
+        assert!(d.insert(3, Home { node: 1, slice: 0 }), "member 1 has room");
+        assert!(d.remove(1, 2) && d.remove(3, 1) && d.is_empty());
+        // An entry naming this node goes when its slice is regained.
+        assert!(d.insert(1, Home { node: 0, slice: 7 }));
+        assert_eq!(d.rehome_slice(7, 0, 0), 1);
+        assert!(d.is_empty());
+    }
+
+    #[test]
+    fn loop_runs_need_ten_seconds_without_a_gap() {
+        let d = Directory::new(1, 9);
+        assert!(!d.loop_persists(1, 5), "no entry");
+        assert!(d.insert(1, Home { node: 1, slice: 0 }));
+        // A SYN with its retransmissions.
+        let t0 = 50_000;
+        for t in [0, 1_000, 3_000, 7_000] {
+            assert!(!d.loop_persists(1, t0 + t));
+        }
+        assert!(d.loop_persists(1, t0 + 15_000));
+        assert!(d.loop_persists(1, t0 + 15_010), "until it is reported");
+        d.loop_reported(1);
+        assert!(!d.loop_persists(1, t0 + 15_020), "at most one report per run");
+        // A gap or a new home starts over.
+        assert!(!d.loop_persists(1, t0 + 60_000));
+        assert!(!d.loop_persists(1, t0 + 69_000));
+        assert!(d.insert(1, Home { node: 1, slice: 0 }));
+        assert!(!d.loop_persists(1, t0 + 71_000));
+        // Across the 32-bit wrap.
+        let w = u64::from(u32::MAX) - 4_000;
+        assert!(!d.loop_persists(1, w));
+        assert!(!d.loop_persists(1, w + 6_000));
+        assert!(d.loop_persists(1, w + 12_000));
     }
 
     #[test]

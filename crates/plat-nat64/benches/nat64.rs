@@ -19,7 +19,7 @@ use plat_cluster::SliceMap;
 use plat_common::config::SteeringMode;
 use plat_common::{Clock, Counters};
 use plat_nat64::mirror::{Mirror, MirrorEntry, MirrorFail, MirrorKeys};
-use plat_nat64::{AdoptInput, AdoptMeta, ClusterSetup, Directory, Nat64, ReplHub, SliceState, WorkerCtx};
+use plat_nat64::{AdoptInput, AdoptMeta, ClusterSetup, Directory, Home, Nat64, ReplHub, SliceState, WorkerCtx};
 use plat_xlat::HEADROOM;
 use plat_xlat::siit::write_v4_header;
 use std::hint::black_box;
@@ -479,6 +479,7 @@ fn ha_fixture_rate(edits: &[(&str, &str)], reserve_ahead: u16, hints: (bool, boo
         slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
         self_id: 0,
         steering: SteeringMode::Drop,
+        steer_prefixes: Vec::new(),
         directory: Arc::new(Directory::new(cfg.nat64.table_shards, cfg.nat64.max_subscribers)),
         tcp_adopt_secs: 300,
         session_hints: hints.0,
@@ -782,5 +783,116 @@ fn bench_mirror(c: &mut Criterion) {
     g.finish();
 }
 
-criterion_group!(benches, bench, bench_flows, bench_block_layouts, bench_mirror);
+/// Most worker threads in the one-subscriber steering benches.
+const STEER_THREADS: usize = 8;
+
+/// `cluster.steering.mode = "forward"` (POAM-017 (b)), 512-byte payload:
+/// a packet sent on to its owner (UDP: one missed `bib6` and `subs`
+/// lookup and two in the directory; TCP without state: `bib6` and directory), and the
+/// owner's side against the same packet delivered directly.
+///
+/// The `one_subscriber_*` benches run the same on several workers for a
+/// single subscriber (PERF-001): forwarded flows meet on one `subs` and one
+/// directory shard whatever their ports, steered flows at the owner spread
+/// over `bib6` by port. Time per packet of every thread together.
+fn bench_steer(c: &mut Criterion) {
+    let cfg = config(&[]);
+    let directory = Arc::new(Directory::new(cfg.nat64.table_shards, cfg.nat64.max_subscribers));
+    let setup = ClusterSetup {
+        slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
+        self_id: 0,
+        steering: SteeringMode::Forward,
+        steer_prefixes: vec![(0, "2001:db8:5e:1::/96".parse().unwrap()), (1, "2001:db8:5e:2::/96".parse().unwrap())],
+        directory: directory.clone(),
+        tcp_adopt_secs: 300,
+        session_hints: true,
+        udp_hints: None,
+        quarantine_secs: 600,
+        reserve_ahead: 8,
+    };
+    let clock = Clock::new();
+    let (sink, rx) = AuditSink::bounded(4096);
+    let nat = Nat64::new_cluster(&cfg, setup, sink, clock.clone()).unwrap();
+    for s in 0..2 {
+        let m = AdoptMeta { epoch: 1, prev_owner: None, reason: AcquireReason::Startup };
+        nat.state().adopt_slice(s, &AdoptInput::default(), m).unwrap();
+    }
+    nat.state().set_slice_owners(&[Some(0), Some(0), Some(1), Some(1)]);
+    let (_hub, mut prods) = ReplHub::new(1 + STEER_THREADS, 65_536, 4);
+    let ctx = WorkerCtx::new(Arc::new(Counters::default()), 1).with_repl(prods.remove(0));
+    let mut fx = Fx { nat, clock, rx, ctx };
+    const SERVER: u32 = 0xc633_6407;
+    let (here, there) = (sub(1, 1), sub(2, 1));
+    assert!(directory.insert(there & !u128::from(u64::MAX), Home { node: 1, slice: 2 }));
+    let direct = udp6(here, 5000, SERVER, 53, &[0u8; 512]);
+    run(&mut fx, &direct).unwrap();
+    let mut steered = direct.clone();
+    steered[24..40].copy_from_slice(&(0x2001_0db8_005e_0001_u128 << 64 | u128::from(SERVER)).to_be_bytes());
+    let udp = udp6(there, 5000, SERVER, 53, &[0u8; 512]);
+    let mut tcp = tcp6(there, 5000, SERVER, 443, 0x10);
+    tcp.truncate(60);
+    let mut buf = vec![0u8; HEADROOM + 2048];
+    let mut g = c.benchmark_group("nat64_steer");
+    g.throughput(Throughput::Elements(1));
+    for (name, pkt, v) in [
+        ("forward_udp", &udp, 6),
+        ("forward_tcp_no_state", &tcp, 6),
+        ("owner_direct_existing_session", &direct, 4),
+        ("owner_steered_existing_session", &steered, 4),
+    ] {
+        assert_eq!(run(&mut fx, pkt).unwrap()[0] >> 4, v, "{name}");
+        g.bench_function(name, |b| {
+            b.iter(|| {
+                buf[HEADROOM..HEADROOM + pkt.len()].copy_from_slice(pkt);
+                black_box(fx.nat.process(&mut buf, HEADROOM, pkt.len(), &mut fx.ctx));
+            })
+        });
+    }
+    // 16 flows per thread; the owner's exist before the timing starts.
+    let flow = |s: u128, t: usize, i: usize| udp6(s, (6000 + t * 16 + i) as u16, SERVER, 53, &[0u8; 512]);
+    for t in 0..STEER_THREADS {
+        for i in 0..16 {
+            assert_eq!(run(&mut fx, &flow(here, t, i)).unwrap()[0] >> 4, 4);
+        }
+    }
+    let mut workers: Vec<_> =
+        prods.into_iter().map(|p| WorkerCtx::new(Arc::new(Counters::default()), 2).with_repl(p)).collect();
+    let nat = &fx.nat;
+    for (name, s, own) in [("forward_udp", there, false), ("owner_steered", here, true)] {
+        for threads in [1, 2, 4, STEER_THREADS] {
+            g.bench_function(format!("one_subscriber_{name}_{threads}t"), |b| {
+                b.iter_custom(|iters| {
+                    let per = iters.div_ceil(threads as u64);
+                    let ready = std::sync::Barrier::new(threads + 1);
+                    let start = std::thread::scope(|sc| {
+                        for (t, ctx) in workers.iter_mut().take(threads).enumerate() {
+                            let (ready, flow, steered) = (&ready, &flow, &steered);
+                            sc.spawn(move || {
+                                let mut pkts: Vec<_> = (0..16).map(|i| flow(s, t, i)).collect();
+                                if own {
+                                    for p in &mut pkts {
+                                        p[24..40].copy_from_slice(&steered[24..40]);
+                                    }
+                                }
+                                let mut buf = vec![0u8; HEADROOM + 2048];
+                                ready.wait();
+                                for k in 0..per {
+                                    let p = &pkts[(k % 16) as usize];
+                                    buf[HEADROOM..HEADROOM + p.len()].copy_from_slice(p);
+                                    black_box(nat.process(&mut buf, HEADROOM, p.len(), ctx));
+                                }
+                            });
+                        }
+                        ready.wait();
+                        Instant::now()
+                    });
+                    start.elapsed()
+                })
+            });
+        }
+    }
+    g.finish();
+}
+
+criterion_group!(benches, bench, bench_flows, bench_steer, bench_block_layouts, bench_mirror);
 criterion_main!(benches);

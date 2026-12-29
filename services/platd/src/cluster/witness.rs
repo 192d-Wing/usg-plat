@@ -280,6 +280,7 @@ pub fn start(f: &WitnessFile, audit: AuditSink) -> Result<super::ClusterHandle, 
         max_handovers: 1,
         shutdown_ms: 0,
         clients: Vec::new(),
+        steering: plat_common::config::SteeringMode::Drop,
         refuse_on_overflow: false,
     })
 }

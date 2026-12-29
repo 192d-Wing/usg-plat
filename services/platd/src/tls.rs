@@ -591,7 +591,7 @@ mod tests {
                 ),
             );
         let cfg = Config::from_toml(&text).unwrap();
-        let _serial = crate::test_pki::FIPS_HOOK.lock();
+        let _serial = crate::test_pki::FIPS_HOOK.read();
         let s = summary(&cfg).unwrap();
         assert!(s.contains("FIPS: active (aws-lc-rs-fips"), "{s}");
         assert!(s.contains("management: mTLS [2001:db8::10]:9464, 2 allowed client(s)"), "{s}");

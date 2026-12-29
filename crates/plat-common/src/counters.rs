@@ -58,6 +58,9 @@ define_enum!(
         ClusterFenced => "cluster_fenced",
         // New subscriber homed on another node (`cluster.steering.mode = "drop"`).
         Missteered => "missteered",
+        // Steered packet from a peer whose subscriber is homed on another
+        // member again: never forwarded twice.
+        SteerLoop => "steer_loop",
         // Fragments (RFC 6146 §3.4, translation.fragments): incomplete
         // datagram expired; overlap or duplicate (RFC 5722); first fragment
         // short of the transport header or IPv4 offset 1 TCP (RFC 1858,
@@ -104,6 +107,16 @@ define_enum!(
         TxQueueFull => "tx_queue_full",
         // New subscriber found homed on another node (any steering mode).
         ClusterSteerMissteered => "cluster_steer_missteered",
+        // Packets sent on to the subscriber's owner
+        // (`cluster.steering.mode = "forward"`), and packets received at
+        // this member's steering prefix (any mode). Forwarded rising here
+        // without received on the owner: the path between them is broken.
+        ClusterSteerForwarded => "cluster_steer_forwarded",
+        ClusterSteerReceived => "cluster_steer_received",
+        // Subscribers whose steered packets looped here for 10 s and are
+        // not on this node: reported to the peers, which delete the stale
+        // home (one per subscriber and report).
+        ClusterSteerHealed => "cluster_steer_healed",
         // Block allocation skipped: no backup-acked reservation left.
         ClusterReserveStarved => "cluster_reserve_starved",
         // Strict paired pooling refused: the subscriber's address is full
@@ -135,6 +148,9 @@ define_enum!(
 );
 
 /// One worker's counters. Padded so adjacent workers never share a line.
+// Fixed field order: otherwise `rustc` may swap `drops` and `events` when one
+// of them grows, and a new counter changes the code of the packet path.
+#[repr(C)]
 #[derive(Debug)]
 pub struct Counters {
     drops: [CachePadded<AtomicU64>; DropReason::COUNT],
@@ -222,11 +238,13 @@ mod tests {
         d.sort_unstable();
         d.dedup();
         assert_eq!(d.len(), DropReason::COUNT);
-        assert!(d.contains(&"cluster_fenced") && d.contains(&"missteered"));
+        assert!(d.contains(&"cluster_fenced") && d.contains(&"missteered") && d.contains(&"steer_loop"));
         let mut e: Vec<_> = Counter::ALL.iter().map(|c| c.as_str()).collect();
         e.sort_unstable();
         e.dedup();
         assert_eq!(e.len(), Counter::COUNT);
+        assert!(e.contains(&"cluster_steer_forwarded") && e.contains(&"cluster_steer_received"));
+        assert!(e.contains(&"cluster_steer_healed"));
         let c = Counters::default();
         c.record_drop(DropReason::Missteered);
         c.inc(Counter::ClusterSteerMissteered);

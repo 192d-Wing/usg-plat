@@ -2,7 +2,7 @@
 //! sweeper.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 use ahash::RandomState;
@@ -18,7 +18,7 @@ use plat_xlat::Prefix6052;
 use crate::held::{HeldBox, HeldCtx, HeldSlot, HeldSlots, HeldSynExpiry, SLOTS, SynMeta, expiry_of};
 use crate::mirror::{INSTALL_BACKOFF_MS, Mirror, MirrorEntry, MirrorFail, MirrorKeys, NO_SLOT};
 use crate::pool::{AllocFail, BlockRef, Pool, SliceState};
-use crate::repl::{AdoptInput, Directory, ReplProducer, ReplRecord};
+use crate::repl::{AdoptInput, Directory, Home, ReplProducer, ReplRecord};
 use crate::shard::{Map, Sharded, lower_due};
 use crate::tcp::{self, Side, TcpState, Timer};
 
@@ -85,11 +85,12 @@ pub struct Session {
     pub tcp: Option<TcpState>,
     /// UDP session-hint state ([`U_PEND`], [`U_V6`], [`U_V4`],
     /// [`U_RESTORED`], [`U_LIVE`]); always 0 unless
-    /// `cluster.ha.session_hints = "tcp_udp"` (and for TCP and ICMP).
+    /// `cluster.ha.session_hints = "tcp_udp"` (and for ICMP). TCP: 0, or
+    /// [`T_DUE`] while a repeated session hint waits.
     pub uf: u8,
     /// Coarse time (wrapping, units of 1.024 s, [`udp_mark_s`]) of the
     /// session's creation while [`U_PEND`], then of its last hint (or
-    /// restore).
+    /// restore). TCP: the time of the last hint, 0 for none yet.
     pub mark_s: u16,
     /// Session mirror slot ([`NO_SLOT`]: not mirrored; always so without a
     /// mirror).
@@ -124,6 +125,14 @@ pub(crate) const U_V4: u8 = 4;
 pub(crate) const U_RESTORED: u8 = 8;
 /// [`Session::uf`]: hinted; re-hinted once per `timeouts.udp_secs`.
 pub(crate) const U_LIVE: u8 = 16;
+/// [`Session::uf`] of a TCP session: it became ESTABLISHED again within
+/// [`TCP_REHINT_S`] of its last hint; hinted by its first packet after that.
+const T_DUE: u8 = 32;
+
+/// Least time between two hints of one TCP session, in [`udp_mark_s`] units
+/// (about 61 s). Far below TCP_TRANS, so a waiting hint is short-lived, and one
+/// session cannot fill the shared ring.
+const TCP_REHINT_S: u16 = 60;
 
 /// Coarse wrapping time of an engine time in units of 1.024 s (a shift,
 /// not a division, on the per-packet path), as kept in
@@ -411,6 +420,10 @@ pub struct ClusterSetup {
     /// This node's member id (`node.id`).
     pub self_id: MemberId,
     pub steering: SteeringMode,
+    /// `(member id, steering prefix)` of the members that have one
+    /// (`ClusterConfig::steer_prefixes`). This node accepts steered packets
+    /// at its own prefix in every steering mode.
+    pub steer_prefixes: Vec<(MemberId, Ipv6Cidr)>,
     /// Shared with the replicator, which applies peers' `SubHome`/`SubGone`.
     pub directory: Arc<Directory>,
     /// `cluster.ha.tcp_adopt_secs` (0 disables the TCP pickup window).
@@ -444,6 +457,7 @@ impl ClusterSetup {
             slices,
             self_id: cfg.node.id,
             steering: cfg.cluster.steering_mode(),
+            steer_prefixes: cfg.cluster.steer_prefixes().collect(),
             directory: Arc::new(Directory::new(cfg.nat64.table_shards, cfg.nat64.max_subscribers)),
             tcp_adopt_secs: ha.map_or(0, |h| h.tcp_adopt_secs),
             session_hints: ha.is_some_and(|h| h.hints_on()),
@@ -482,6 +496,17 @@ struct ClusterCtx {
     self_id: MemberId,
     slices: SliceMap,
     steering: SteeringMode,
+    /// Per slice: its owner in the current view ([`NO_OWNER`]: unknown).
+    /// Written by the control plane ([`State::set_slice_owners`]), read
+    /// relaxed by workers on the steering miss path only: a reader that sees
+    /// half of an update acts as a node that has not adopted the view yet,
+    /// which the one-hop rule already covers.
+    owners: Box<[AtomicU16]>,
+    /// Engine time of the last [`State::set_slice_owners`].
+    owners_at_ms: AtomicU64,
+    /// Stale-home reports ([`State::steer_loop`]): engine time of the
+    /// current clock tick (upper bits) and reports in it (low 8 bits).
+    heals: AtomicU64,
     directory: Arc<Directory>,
     tcp_adopt_ms: u64,
     /// See [`ClusterSetup::session_hints`].
@@ -505,6 +530,52 @@ struct ClusterCtx {
     /// Per slice: a [`Release`] cursor is in progress (POAM-048). Written
     /// and read by the control plane only, never by a worker.
     releasing: Box<[std::sync::atomic::AtomicBool]>,
+}
+
+/// [`ClusterCtx::owners`]: no known owner.
+const NO_OWNER: u16 = u16::MAX;
+/// A stale home is reported only when the view is at least this old.
+pub const STEER_HEAL_MS: u64 = 10_000;
+/// Stale homes reported per clock tick (10 ms) on the node: 100 000 lost
+/// `SubGone` records heal in about a minute, and a tick's reports stay far
+/// below the smallest replication ring (1024 entries).
+const HEALS_PER_TICK: u64 = 16;
+
+impl ClusterCtx {
+    #[inline]
+    fn forwards(&self) -> bool {
+        self.steering == SteeringMode::Forward
+    }
+
+    fn owner_of(&self, s: SliceId) -> Option<MemberId> {
+        self.owners.get(usize::from(s)).map(|o| o.load(Ordering::Relaxed)).filter(|&o| o != NO_OWNER)
+    }
+
+    /// Takes one of the [`HEALS_PER_TICK`] reports of the clock tick `now`.
+    /// Also false when another worker took one at the same moment: the
+    /// subscriber's next packet asks again.
+    fn heal_token(&self, now: u64) -> bool {
+        let v = self.heals.load(Ordering::Relaxed);
+        let new = match (v >> 8, v & 0xff) {
+            (t, _) if t < now => (now << 8) | 1,
+            (_, n) if n < HEALS_PER_TICK => v + 1,
+            _ => return false,
+        };
+        self.heals.compare_exchange(v, new, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    }
+}
+
+/// Where a subscriber without state on this node belongs (mode `forward`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerHome {
+    /// No home known, or a stale one: the home slice is served here and the
+    /// subscriber is not in it.
+    Here,
+    /// The home slice is changing hands: this node owns it and does not
+    /// serve it yet, or its owner is unknown.
+    Moving,
+    /// Another member owns the home slice.
+    Member(MemberId),
 }
 
 /// Side effects of a session update on the worker path
@@ -843,6 +914,9 @@ impl State {
             self_id: setup.self_id,
             slices: setup.slices,
             steering: setup.steering,
+            owners: (0..n_slices).map(|_| AtomicU16::new(NO_OWNER)).collect(),
+            owners_at_ms: AtomicU64::new(clock.now_ms()),
+            heals: AtomicU64::new(0),
             directory: setup.directory,
             tcp_adopt_ms: u64::from(setup.tcp_adopt_secs) * 1000,
             session_hints: setup.session_hints,
@@ -1290,7 +1364,7 @@ impl State {
     fn alloc_port(
         &self,
         s: &mut Subscriber,
-        sub: u128,
+        (sub, known): (u128, bool),
         p: u8,
         counters: &Counters,
         repl: Option<&ReplProducer>,
@@ -1308,11 +1382,22 @@ impl State {
                 return Ok((k4, b.r.addr_idx));
             }
         }
+        let prefer = blocks.iter().find(|b| self.pool.idx_active(b.r.addr_idx)).map(|b| b.r.addr_idx);
+        // COMPLIANCE MAPPING:
+        // - NIST 800-53: SC-24, AU-10 - a known subscriber whose every block
+        //   sits in a slice changing hands gets no block in another slice
+        //   (mode `forward`): it would have a second home once the slice is
+        //   served again. The sender retries. Decided from the same reads
+        //   that would pick the address, so a slice fenced meanwhile cannot
+        //   slip through.
+        // - RFC 4787 REQ-2 - the external address is kept
+        if known && prefer.is_none() && self.forwards() {
+            return Err(DropReason::ClusterFenced);
+        }
         if blocks.len() >= usize::from(self.max_blocks) {
             self.limit(LimitKind::SubscriberBlocks, sub);
             return Err(DropReason::SubscriberLimit);
         }
-        let prefer = blocks.iter().find(|b| self.pool.idx_active(b.r.addr_idx)).map(|b| b.r.addr_idx);
         let r = match self.pool.alloc_block(prefer, self.paired) {
             Ok(r) => r,
             Err(f) => {
@@ -1386,7 +1471,22 @@ impl State {
         if let Some(m) = g6.get(&k6) {
             return Ok(*m);
         }
-        self.bib_create(g6, k6, create, counters, repl)
+        self.bib_create(g6, k6, create, counters, repl, false)
+    }
+
+    /// [`State::bib_for`] for a packet another member steered here.
+    pub(crate) fn bib_for_steered(
+        &self,
+        k6: Key6,
+        create: bool,
+        counters: &Counters,
+        repl: &Option<ReplProducer>,
+    ) -> Result<Mapped, DropReason> {
+        let g6 = self.bib6.lock(&k6);
+        if let Some(m) = g6.get(&k6) {
+            return Ok(*m);
+        }
+        self.bib_create(g6, k6, create, counters, repl, true)
     }
 
     /// The miss path of [`State::bib_for`], out of line so the per-packet
@@ -1399,6 +1499,7 @@ impl State {
         create: bool,
         counters: &Counters,
         repl: &Option<ReplProducer>,
+        steered: bool,
     ) -> Result<Mapped, DropReason> {
         let repl = repl.as_ref();
         if !create {
@@ -1412,7 +1513,7 @@ impl State {
             let (mut gs, sub_due) = self.subs.lock_due(&sub);
             let is_new = !gs.contains_key(&sub);
             if is_new && let Some(c) = &self.cluster {
-                self.check_home(c, sub, counters)?;
+                self.check_home(c, sub, counters, steered)?;
             }
             if is_new {
                 // COMPLIANCE MAPPING:
@@ -1459,7 +1560,7 @@ impl State {
                 sessions: Arc::new(AtomicU32::new(0)),
                 rng: self.seed.fetch_add(0x9e37_79b9_7f4a_7c15, Ordering::Relaxed) | 1,
             });
-            match self.alloc_port(s, sub, k6.proto, counters, repl) {
+            match self.alloc_port(s, (sub, !is_new), k6.proto, counters, repl) {
                 Ok((k4, ai)) => {
                     if is_new && let Some(slice) = self.pool.slice_of_idx(ai) {
                         self.repl(repl, ReplRecord::SubHome { sub, slice });
@@ -1541,20 +1642,166 @@ impl State {
     /// COMPLIANCE MAPPING:
     /// - NIST 800-53: AU-10, SI-4 - a subscriber homed on another member is
     ///   counted (`cluster_steer_missteered`) and, in `drop` mode, refused
-    ///   (`missteered`) so it is never attributed on two nodes at once
+    ///   (`missteered`) so it is never attributed on two nodes at once;
+    ///   in `forward` mode the engine sends it to the owner
+    /// - NIST 800-53: SC-24 - in `forward` mode nothing is created while
+    ///   the subscriber's slice is changing hands (`cluster_fenced`)
+    // POAM: POAM-017 (b) "one home" holds only as far as this node knows the
+    // home. A subscriber still gets a second one when its first packets
+    // reach two members before the first `SubHome` arrives (a /64 has many
+    // sources, the edge hashes each), when a `SubHome` was lost or refused
+    // at the directory cap, when the wait for homes at start expired, and
+    // while a member runs mode `drop` or `count` or an older version (homes
+    // doubled by `count` stay doubled until idle). Each block is still
+    // logged by the node that assigned it.
     #[cold]
     #[inline(never)]
-    fn check_home(&self, c: &ClusterCtx, sub: u128, counters: &Counters) -> Result<(), DropReason> {
+    fn check_home(&self, c: &ClusterCtx, sub: u128, counters: &Counters, steered: bool) -> Result<(), DropReason> {
+        if c.forwards() {
+            return match self.home_in_view(c, sub) {
+                (SteerHome::Member(_), _) => {
+                    counters.inc(Counter::ClusterSteerMissteered);
+                    Err(DropReason::Missteered)
+                }
+                (SteerHome::Moving, _) => Err(DropReason::ClusterFenced),
+                // A peer says this subscriber lives here, and it is not
+                // known at all: while a slice of this node is still being
+                // adopted, the subscriber may be in it.
+                (SteerHome::Here, false) if steered && !self.pool.own_slices_active() => Err(DropReason::ClusterFenced),
+                (SteerHome::Here, _) => Ok(()),
+            };
+        }
         match c.directory.home_of(sub) {
             Some(h) if h.node != c.self_id => {
                 counters.inc(Counter::ClusterSteerMissteered);
                 match c.steering {
                     SteeringMode::Count => Ok(()),
-                    // `forward` is rejected by config validation (phase 2).
+                    // `forward` returned above.
                     SteeringMode::Drop | SteeringMode::Forward => Err(DropReason::Missteered),
                 }
             }
             _ => Ok(()),
+        }
+    }
+
+    /// Steering mode `forward` is on (false without a cluster).
+    #[inline]
+    pub(crate) fn forwards(&self) -> bool {
+        self.cluster.as_deref().is_some_and(ClusterCtx::forwards)
+    }
+
+    /// The home of `sub` through the current view, and whether the
+    /// directory has an entry at all.
+    fn home_in_view(&self, c: &ClusterCtx, sub: u128) -> (SteerHome, bool) {
+        match c.directory.resolve(sub, |s| c.owner_of(s)) {
+            None => (SteerHome::Here, false),
+            Some((_, Some(m))) if m != c.self_id => (SteerHome::Member(m), true),
+            Some((s, Some(_))) if self.pool.slice_state(s) == Some(SliceState::Active) => (SteerHome::Here, true),
+            Some(_) => (SteerHome::Moving, true),
+        }
+    }
+
+    /// Whether every slice the view gives this node is Active: as
+    /// maintained, and recomputed from the owner table and the slice states
+    /// (test support; they must agree).
+    #[cfg(any(test, feature = "model"))]
+    pub fn own_slices_active_check(&self) -> (bool, bool) {
+        let scan = self.cluster.as_deref().is_none_or(|c| {
+            (0..c.owners.len())
+                .map(|i| i as SliceId)
+                .filter(|&s| c.owner_of(s) == Some(c.self_id))
+                .all(|s| self.pool.slice_state(s) == Some(SliceState::Active))
+        });
+        assert_eq!(scan, self.pool.own_slices_active_scan(), "the pool's owner flags follow the owner table");
+        (self.pool.own_slices_active(), scan)
+    }
+
+    /// Where a packet of the subscriber holding `addr` belongs when this
+    /// node has no mapping for it (one directory shard lock). Always
+    /// [`SteerHome::Here`] outside mode `forward`. The subscriber may also
+    /// have blocks here (two homes): the mapping can still be the other
+    /// node's.
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn steer_target(&self, addr: u128) -> SteerHome {
+        match self.cluster.as_deref() {
+            Some(c) if c.forwards() => self.home_in_view(c, addr & self.sub_mask).0,
+            _ => SteerHome::Here,
+        }
+    }
+
+    /// [`State::steer_target`] for a fragment, which cannot be matched to a
+    /// mapping: [`SteerHome::Here`] also when the subscriber is known here
+    /// (directory shard, released, then the `subs` shard).
+    pub(crate) fn steer_target_unknown(&self, addr: u128) -> SteerHome {
+        match self.steer_target(addr) {
+            SteerHome::Member(_) if self.has_subscriber(addr) => SteerHome::Here,
+            h => h,
+        }
+    }
+
+    /// Whether the subscriber holding `addr` has an entry on this node
+    /// (serving or not).
+    ///
+    /// For the replicator: a `SubGone` drained after the subscriber came
+    /// back (its new `SubHome` is on another ring, so it may have been
+    /// drained first) must not be sent.
+    pub fn has_subscriber(&self, addr: u128) -> bool {
+        let sub = addr & self.sub_mask;
+        self.subs.lock(&sub).contains_key(&sub)
+    }
+
+    /// A steered packet of the subscriber holding `addr` would have to be
+    /// forwarded again: the sender takes this node for the owner, this
+    /// node's directory names another member, so one entry is stale. This
+    /// node knows only one thing for certain: the subscriber is not here.
+    /// When the loop has gone on for 10 s, under a view at least as old and
+    /// with every own slice served, it says so (`SubGone`, the existing
+    /// peer message), which removes exactly the entries that name this node.
+    /// The local entry stays: it may be right, and deleting it would give
+    /// the subscriber a second home here.
+    ///
+    /// Lock order `subs → directory`, as in the create path; holding `subs`
+    /// orders the record against a `SubHome` for the same subscriber.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: SC-24, AU-10 - a stale home heals without a second
+    ///   one being created on a guess
+    /// - NIST 800-53: SC-5 - constant work per packet; at most one record
+    ///   per subscriber and 10 s, and [`HEALS_PER_TICK`] per clock tick on
+    ///   the node. A subscriber that finds the limit reached, or the ring
+    ///   full, keeps its run and reports with a later packet
+    /// - NIST 800-53: SI-4 - reports are counted (`cluster_steer_healed`)
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn steer_loop(&self, addr: u128, counters: &Counters, repl: Option<&ReplProducer>) {
+        let (Some(c), Some(tx)) = (self.cluster.as_deref(), repl) else { return };
+        let now = self.clock.now_ms();
+        if now.saturating_sub(c.owners_at_ms.load(Ordering::Relaxed)) < STEER_HEAL_MS || !self.pool.own_slices_active()
+        {
+            return;
+        }
+        let sub = addr & self.sub_mask;
+        let g = self.subs.lock(&sub);
+        if g.contains_key(&sub) || !c.directory.loop_persists(sub, now) || !c.heal_token(now) {
+            return;
+        }
+        if tx.push(ReplRecord::SubGone { sub }) {
+            c.directory.loop_reported(sub);
+            counters.inc(Counter::ClusterSteerHealed);
+        }
+        drop(g);
+    }
+
+    /// Records, in mode `forward`, that `sub`'s blocks of slice `s` left
+    /// this node with the slice: until the next owner announces the
+    /// subscriber, its packets are sent there instead of getting a second
+    /// home here. Called with the `subs` shard held that also decides
+    /// whether a subscriber is new (`subs → directory`), so there is no gap.
+    fn note_moved(&self, s: SliceId, sub: u128) {
+        if let Some(c) = self.cluster.as_deref().filter(|c| c.forwards()) {
+            // Refused at the member's cap: served as new, as without an entry.
+            c.directory.insert(sub, Home { node: c.owner_of(s).unwrap_or(c.self_id), slice: s });
         }
     }
 
@@ -1591,10 +1838,9 @@ impl State {
     /// shortens the lifetime (rare); a steady-state refresh never touches it
     /// (POAM-012).
     ///
-    /// Returns true when the session first became ESTABLISHED (from V6
-    /// INIT, V4 INIT or Pickup): the caller then emits its session hint.
-    /// TRANS → ESTABLISHED does not count, so a remote looping RST and ACK
-    /// cannot flood the replication ring (SC-5).
+    /// Returns true when the session became ESTABLISHED
+    /// ([`tcp::hint_due`]): the caller then calls [`Self::hint`], which
+    /// limits repeats per session (SC-5).
     #[inline]
     fn refresh(&self, p: u8, s: &mut Session, side: Side, flags: u8, now: u64, due: &AtomicU64) -> bool {
         let mut est = false;
@@ -1603,7 +1849,7 @@ impl State {
                 let (n, t) = tcp::step(st, side, flags);
                 if n != st {
                     s.tcp = Some(n);
-                    est = tcp::first_established(st, n);
+                    est = tcp::hint_due(st, n);
                 }
                 t
             }
@@ -1624,23 +1870,39 @@ impl State {
     }
 
     /// Queues the session hint of a TCP session that just became
-    /// ESTABLISHED (cold: once per connection), under the `bib4` shard the
-    /// caller holds. No lock, no allocation: one SPSC push, dropped and
-    /// counted (slice resynced) when the ring is full.
+    /// ESTABLISHED (cold), under the `bib4` shard the caller holds. No
+    /// lock, no allocation: one SPSC push, dropped and counted (slice
+    /// resynced) when the ring is full.
+    ///
+    /// A session can become ESTABLISHED at packet rate (5-tuple reopened, or
+    /// RST and ACK in a loop), so it is hinted at most once per
+    /// [`TCP_REHINT_S`]. An earlier repeat is put off ([`T_DUE`]), not
+    /// skipped: a closed or reset session is not exported, so a snapshot
+    /// taken meanwhile has removed the first hint at the backup. The clock wrap (about 18.6 h) at worst puts a
+    /// hint off by the same time.
     ///
     /// COMPLIANCE MAPPING:
     /// - NIST 800-53: CP-10 - the backup learns every established TCP
     ///   session of the slice (POAM-028)
-    /// - NIST 800-53: SC-5 - at most one record per connection, never per
-    ///   packet; bounded ring
+    /// - NIST 800-53: SC-5 - per session one record, then at most one per
+    ///   `TCP_REHINT_S`, so `max_sessions_per_subscriber` bounds what one
+    ///   subscriber can queue; bounded ring
     #[cold]
     #[inline(never)]
-    fn hint(&self, repl: Option<&ReplProducer>, k4: Key4, remote: (u32, u16)) {
+    fn hint(&self, repl: Option<&ReplProducer>, k4: Key4, remote: (u32, u16), s: &mut Session, now: u64) {
         let (Some(tx), Some(c)) = (repl, self.cluster.as_deref()) else { return };
         if !c.session_hints || k4.proto != proto::TCP || remote.0 == 0 || remote.1 == 0 || k4.port == 0 {
             return;
         }
         let Some(slice) = self.pool.index(k4.addr).and_then(|i| self.pool.slice_of_idx(i)) else { return };
+        // 0 means "never hinted"; reading 0 as 1 costs one unit at a wrap.
+        let now_s = udp_mark_s(now).max(1);
+        if s.mark_s != 0 && now_s.wrapping_sub(s.mark_s) < TCP_REHINT_S {
+            s.uf = T_DUE;
+            return;
+        }
+        s.uf = 0;
+        s.mark_s = now_s;
         tx.push(ReplRecord::SessHint {
             slice,
             proto: proto::TCP,
@@ -1659,8 +1921,9 @@ impl State {
         if self.udp_hint_init != 0 && p == proto::UDP { self.udp_hint_init | side } else { 0 }
     }
 
-    /// UDP hint step of a live session with [`Session::uf`] != 0 (only with
-    /// `session_hints = "tcp_udp"`), under the caller's `bib4` shard.
+    /// Hint step of a live session with [`Session::uf`] != 0 (UDP with
+    /// `session_hints = "tcp_udp"`, or a TCP session with a hint put off),
+    /// under the caller's `bib4` shard.
     /// Returns whether the packet may refresh the session (always true
     /// today; kept so the call sites stay one short-circuit). A hinted
     /// session costs one 16-bit compare per packet.
@@ -1707,6 +1970,12 @@ impl State {
         side: Side,
         now: u64,
     ) -> bool {
+        if s.uf == T_DUE {
+            if s.tcp == Some(TcpState::Established) {
+                self.hint(repl, k4, remote, s, now);
+            }
+            return true;
+        }
         let now_s = udp_mark_s(now);
         if s.uf & U_RESTORED != 0 {
             // An IPv6-side packet refreshes it as it would have created it
@@ -1903,7 +2172,7 @@ impl State {
                 if (s.uf == 0 || self.udp_note(repl, k4, remote, s, Side::V6, now))
                     && self.refresh(k4.proto, s, Side::V6, flags, now, due)
                 {
-                    self.hint(repl, k4, remote);
+                    self.hint(repl, k4, remote, s, now);
                 }
                 if mirror && s.slot == NO_SLOT && s.uf & (U_PEND | U_RESTORED) == 0 {
                     self.mirror_install(k4, bib, remote, true);
@@ -1930,13 +2199,14 @@ impl State {
         };
         self.admit_session(bib)?;
         let uf = self.udp_init(k4.proto, U_V6);
-        bib.insert_session(remote, Session::with_hint(now + life, tcp, uf, udp_mark_s(now)));
-        lower_due(due, now + life);
-        counters.inc(Counter::SessionCreated);
+        let mut s = Session::with_hint(now + life, tcp, uf, if uf == 0 { 0 } else { udp_mark_s(now) });
         // Simultaneous open completes at creation.
         if tcp == Some(TcpState::Established) {
-            self.hint(repl, k4, remote);
+            self.hint(repl, k4, remote, &mut s, now);
         }
+        bib.insert_session(remote, s);
+        lower_due(due, now + life);
+        counters.inc(Counter::SessionCreated);
         // Q3: with UDP hints a flow mirrors only once it has hinted.
         if mirror && uf == 0 {
             self.mirror_install(k4, bib, remote, false);
@@ -2050,7 +2320,7 @@ impl State {
                 if (s.uf == 0 || self.udp_note(repl, k4, remote, s, Side::V4, now))
                     && self.refresh(k4.proto, s, Side::V4, flags, now, due)
                 {
-                    self.hint(repl, k4, remote);
+                    self.hint(repl, k4, remote, s, now);
                 }
                 if mirror && s.slot == NO_SLOT && s.uf & (U_PEND | U_RESTORED) == 0 {
                     self.mirror_install(k4, bib, remote, true);
@@ -2087,7 +2357,7 @@ impl State {
         self.admit_session(bib)?;
         let expires = now + self.timeout(k4.proto, tcp);
         let uf = self.udp_init(k4.proto, U_V4);
-        bib.insert_session(remote, Session::with_hint(expires, tcp, uf, udp_mark_s(now)));
+        bib.insert_session(remote, Session::with_hint(expires, tcp, uf, if uf == 0 { 0 } else { udp_mark_s(now) }));
         lower_due(due, expires);
         counters.inc(Counter::SessionCreated);
         if mirror && uf == 0 {
@@ -2798,8 +3068,11 @@ impl State {
             //   still being adopted is kept: its adopt record may not be
             //   queued yet (the log phase can wait for audit room), so a
             //   release now would precede it; the adoption or its abandon
-            //   owns the block until the slice is Active
-            if self.adopting_idx(b.r.addr_idx) {
+            //   owns the block until the slice is Active. In mode
+            //   `forward` a fenced slice's block is kept too: the release
+            //   (or the regain) owns it, and a subscriber removed here
+            //   would look new and get a second home.
+            if self.adopting_idx(b.r.addr_idx) || self.fenced_forward(b.r.addr_idx) {
                 next = next.min(now + ADOPTING_RECHECK_MS);
                 return true;
             }
@@ -2989,6 +3262,25 @@ impl State {
         self.pool.slice_state(s)
     }
 
+    /// The owner of every slice in the view just adopted (`owners[s]`;
+    /// missing or `None`: unknown). Steering mode `forward` resolves every
+    /// home through it. Call it once per adopted view, before the first
+    /// [`State::release_step`] and [`State::adopt_begin`] of that view.
+    /// O(slices), one slice mutex at a time, any mode.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: CP-10, SC-5(2) - one update re-targets every
+    ///   subscriber of a moved slice
+    pub fn set_slice_owners(&self, owners: &[Option<MemberId>]) {
+        let Some(c) = self.cluster.as_deref() else { return };
+        for (i, o) in c.owners.iter().enumerate() {
+            let owner = owners.get(i).copied().flatten();
+            o.store(owner.unwrap_or(NO_OWNER), Ordering::Relaxed);
+            self.pool.set_slice_own(i as SliceId, owner == Some(c.self_id));
+        }
+        c.owners_at_ms.store(self.clock.now_ms(), Ordering::Relaxed);
+    }
+
     /// Sets a slice's ownership state directly (e.g. re-activating a slice
     /// regained with an unbroken view chain). Use [`State::adopt_slice`]
     /// for a takeover and [`State::fence_slice`] to stop serving. Returns
@@ -3031,6 +3323,12 @@ impl State {
     /// Pool index `idx` is in a slice being adopted (sweeper only).
     fn adopting_idx(&self, idx: u32) -> bool {
         self.pool.slice_of_idx(idx).and_then(|s| self.pool.slice_state(s)) == Some(SliceState::Adopting)
+    }
+
+    /// Pool index `idx` is in a fenced slice in mode `forward` (sweeper only).
+    fn fenced_forward(&self, idx: u32) -> bool {
+        self.forwards()
+            && self.pool.slice_of_idx(idx).and_then(|s| self.pool.slice_state(s)) == Some(SliceState::Fenced)
     }
 
     fn in_slice(&self, s: SliceId, a: u32) -> bool {

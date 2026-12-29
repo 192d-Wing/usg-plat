@@ -60,6 +60,7 @@ use plat_cluster::{
     AcquireReason, Action, MemberId, Membership, MembershipConfig, Msg, Persisted, ReleaseReason, Role, SliceId,
     SliceMap, View,
 };
+use plat_common::config::SteeringMode;
 use plat_common::{Clock, Config};
 use plat_nat64::{
     ADOPT_STEP_BUDGET, AdoptError, AdoptInput, AdoptMeta, AdoptSource, Adoption, Nat64, RELEASE_STEP_BUDGET, Release,
@@ -232,6 +233,7 @@ pub struct Shared {
     pub hub: Option<Arc<ReplHub>>,
     pub nat: Option<Arc<Nat64>>,
     map: Option<SliceMap>,
+    steering: SteeringMode,
     snap: Mutex<Snap>,
     /// [startup, takeover, handover, failback, manual]
     takeovers: [AtomicU64; 5],
@@ -336,6 +338,26 @@ fn hints_mode(n: &plat_nat64::Nat64) -> u8 {
         (true, false) => 1,
         (false, false) => 0,
     }
+}
+
+/// Steering metrics (SI-4, CM-6, POAM-017 (b)). `plat_cluster_steering_mode`:
+/// 0 count, 1 drop, 2 forward. The per-packet counters are rendered with the
+/// worker counters.
+fn render_steering(o: &mut String, mode: SteeringMode, st: &super::replicator::ReplStats) {
+    use std::fmt::Write as _;
+    let v = match mode {
+        SteeringMode::Count => 0,
+        SteeringMode::Drop => 1,
+        SteeringMode::Forward => 2,
+    };
+    let _ = write!(
+        o,
+        "# TYPE plat_cluster_steering_mode gauge\nplat_cluster_steering_mode {v}\n\
+         # TYPE plat_cluster_homes_unconfirmed_total counter\nplat_cluster_homes_unconfirmed_total {}\n\
+         # TYPE plat_cluster_dual_home_total counter\nplat_cluster_dual_home_total {}\n",
+        st.homes_unconfirmed.load(Ordering::Relaxed),
+        st.dual_home.load(Ordering::Relaxed)
+    );
 }
 
 /// Session-hint metrics (SI-4, POAM-028): `sent` on the primary, the rest
@@ -654,6 +676,7 @@ impl Shared {
                 let g = r.lock();
                 (g.stats.clone(), g.shadow.clone())
             };
+            render_steering(o, self.steering, &st);
             let _ = write!(
                 o,
                 "# TYPE plat_cluster_resync_total counter\nplat_cluster_resync_total {}\n\
@@ -828,6 +851,12 @@ const REPL_IDLE_MAX: Duration = Duration::from_millis(16);
 
 impl Inbound for Glue {
     fn control(&self, from: MemberId, msg: Msg) {
+        if let Msg::SyncStatus { epoch, in_sync } = msg
+            && let Some(r) = self.repl.as_ref().and_then(std::sync::Weak::upgrade)
+        {
+            r.lock().on_sync_status(from, epoch, in_sync);
+            self.wake.wake();
+        }
         if self.tx.try_send(In::Msg(from, msg)).is_err() {
             // Like a lost message: membership tolerates loss.
             self.dropped.fetch_add(1, Ordering::Relaxed);
@@ -850,9 +879,9 @@ impl Inbound for Glue {
 
     fn link(&self, peer: MemberId, up: bool) {
         if let Some(r) = self.repl.as_ref().and_then(std::sync::Weak::upgrade) {
-            if up {
-                r.lock().announce_homes(Some(peer));
-            } else {
+            // A new link is noticed by the replicator itself, which then
+            // announces every home again.
+            if !up {
                 r.lock().link_down(peer);
             }
         }
@@ -1018,6 +1047,7 @@ impl Ctl {
                         }),
                     });
                     self.sh.net.epoch.store(v.epoch, Ordering::Relaxed);
+                    self.set_slice_owners(&v);
                     if let Some(r) = &self.sh.repl {
                         r.lock().set_view(&v, self.m.weights());
                         self.repl_wake.wake();
@@ -1052,6 +1082,35 @@ impl Ctl {
         self.refresh();
     }
 
+    /// Tells the engine who owns each slice in the view just adopted. The
+    /// only way a view changes is `Action::ViewAdopted` (startup, takeover,
+    /// handover, operator commands); losing the lease keeps the view. The
+    /// view's releases precede this action in its batch but only fence and
+    /// create cursors; every release and adoption step runs after the batch
+    /// ([`Ctl::run`]), so a step always sees the owners of the newest view.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: CP-10, SC-24 - subscribers of a moved slice are sent
+    ///   to its new owner from the first release step on (POAM-017 (b))
+    fn set_slice_owners(&self, v: &View) {
+        let (Some(nat), Some(map)) = (&self.sh.nat, &self.sh.map) else { return };
+        let owners: Vec<_> = (0..map.len()).map(|s| v.primary(s as SliceId, self.m.weights())).collect();
+        nat.state().set_slice_owners(&owners);
+    }
+
+    /// Steering mode `forward`: a node that serves nothing yet (it started,
+    /// or restarted while still live in the view) waits for its peers'
+    /// homes before its first slice; without them it would give their
+    /// subscribers a second home. Bounded over all views together
+    /// (`HOMES_WAIT`, `HOMES_WAIT_MAX`; [`Replicator::homes_known`]). A node
+    /// that serves already never waits, so a takeover is not delayed.
+    fn homes_wait(&self) -> bool {
+        let (Some(nat), Some(map), Some(r)) = (&self.sh.nat, &self.sh.map, &self.sh.repl) else { return false };
+        self.sh.steering == SteeringMode::Forward
+            && !(0..map.len()).any(|s| nat.state().slice_state(s as SliceId) == Some(SliceState::Active))
+            && !r.lock().homes_known(false)
+    }
+
     fn hook(&self, kind: plat_audit::HookKind, slice: SliceId, epoch: u64, reason: &'static str) {
         let (Some(h), Some(c)) = (&self.hooks, self.sh.map.as_ref().and_then(|m| m.cidr(slice))) else { return };
         h.submit(HookJob { kind, slice: c, epoch, reason });
@@ -1066,6 +1125,7 @@ impl Ctl {
         // that hands over many slices at once to several members still
         // causes a cluster-wide adoption burst (no global rate limit).
         let mut handovers = 0;
+        let homes_wait = !self.pending.is_empty() && self.homes_wait();
         let jobs = std::mem::take(&mut self.pending);
         for mut j in jobs {
             let graceful = matches!(j.reason, AcquireReason::Handover | AcquireReason::Failback);
@@ -1074,9 +1134,16 @@ impl Ctl {
                 let rel = st.slice_releasing(j.slice);
                 (rel, runs_ahead(st.slice_state(j.slice), rel, j.prev_owner, self.sh.me))
             });
+            // A complete fenced slice regained after a lease loss: this
+            // node had the homes.
+            let regain = ahead && j.prev_owner == Some(self.sh.me);
             // A slice being released is adopted only after its release
             // is done (SC-24, POAM-048).
-            if releasing || (self.cur.is_some() && !ahead) || (graceful && handovers >= self.max_handovers) {
+            if releasing
+                || (homes_wait && !regain)
+                || (self.cur.is_some() && !ahead)
+                || (graceful && handovers >= self.max_handovers)
+            {
                 self.pending.push(j);
                 continue;
             }
@@ -1242,7 +1309,7 @@ impl Ctl {
         }
         // B-9: peers learn the adopted subscribers' new home.
         if let Some(r) = &self.sh.repl {
-            r.lock().announce_homes(None);
+            r.lock().announce_homes();
         }
         self.hook(plat_audit::HookKind::Announce, j.slice, j.epoch, areason.as_str());
         if matches!(j.reason, AcquireReason::Handover | AcquireReason::Failback)
@@ -1546,7 +1613,12 @@ impl Ctl {
             self.sync_sent = None;
             return;
         }
-        let in_sync = r.lock().backup_in_sync().unwrap_or(false);
+        let in_sync = {
+            let mut r = r.lock();
+            // Live members this node backs up nothing for send it no
+            // snapshot: their homes are confirmed separately.
+            r.backup_in_sync().unwrap_or(false) && r.homes_known(true)
+        };
         self.m.set_sync(me, v.epoch, in_sync);
         let now = Instant::now();
         if self
@@ -1798,6 +1870,8 @@ pub struct Core {
     pub shutdown_ms: u64,
     /// `translation.client_prefixes` (replication input validation).
     pub clients: Vec<plat_common::Ipv6Cidr>,
+    /// `cluster.steering.mode`.
+    pub steering: SteeringMode,
     /// `audit.on_overflow = "refuse_new_bindings"`.
     pub refuse_on_overflow: bool,
 }
@@ -1885,6 +1959,8 @@ pub fn launch(core: Core) -> Result<ClusterHandle, String> {
                 max_frame: core.net.max_frame,
                 queue_bytes: core.net.queue_bytes,
                 clients: core.clients.clone(),
+                steering: core.steering,
+                auto_failover: core.mcfg.auto_failover,
                 peers: core
                     .voters
                     .iter()
@@ -1913,6 +1989,7 @@ pub fn launch(core: Core) -> Result<ClusterHandle, String> {
         hub: core.hub,
         nat: core.nat,
         map,
+        steering: core.steering,
         snap: Mutex::new(Snap::default()),
         takeovers: Default::default(),
         handovers: AtomicU64::new(0),
@@ -2107,6 +2184,7 @@ pub fn start(
         max_handovers: usize::from(ha.max_concurrent_handovers),
         shutdown_ms: ha.shutdown_handover_ms,
         clients: cfg.translation.client_prefixes.clone(),
+        steering: cfg.cluster.steering_mode(),
         refuse_on_overflow: cfg.audit.on_overflow == plat_common::config::OverflowPolicy::RefuseNewBindings,
     })
 }

@@ -680,3 +680,106 @@ fn dropped_after_mapping_leaves_no_state() {
     );
     assert_eq!(fx.nat.state().session_count(), 0, "session for a dropped packet");
 }
+
+/// A client may reuse its source port to the same server while the session of
+/// the closed connection still runs on TCP_TRANS (VM run 2026-12-29: a live
+/// flow lost its session 240 s after the FINs of the connection before it).
+#[test]
+fn reopened_five_tuple_outlives_the_closed_connection() {
+    for v6_opens in [true, false] {
+        let mut fx = fixture(&[]);
+        let s = sub(1, 1);
+        let up = |fx: &mut Fx, f| run(fx, &tcp6(s, 40000, SERVER, 443, f)).map(|p| tuple4(&p));
+        let m = up(&mut fx, SYN).unwrap();
+        let down = |fx: &mut Fx, f| run(fx, &tcp4(SERVER, 443, m.0, m.1, f)).map(|_| ());
+        down(&mut fx, SYN | ACK).unwrap();
+        up(&mut fx, FIN | ACK).unwrap();
+        down(&mut fx, FIN | ACK).unwrap();
+        up(&mut fx, ACK).unwrap();
+
+        fx.clock.advance(Duration::from_secs(TCP_TRANS_S / 2));
+        fx.nat.state().sweep();
+        if v6_opens {
+            assert_eq!(up(&mut fx, SYN).unwrap(), m);
+            down(&mut fx, SYN | ACK).unwrap();
+        } else {
+            down(&mut fx, SYN).unwrap();
+            assert_eq!(up(&mut fx, SYN | ACK).unwrap(), m);
+        }
+        for t in 0..TCP_TRANS_S {
+            fx.clock.advance(Duration::from_secs(1));
+            fx.nat.state().sweep();
+            assert_eq!(up(&mut fx, ACK), Ok(m), "IPv6 opens: {v6_opens}, {t} s after the reopen");
+            assert_eq!(down(&mut fx, ACK), Ok(()), "IPv6 opens: {v6_opens}, {t} s after the reopen");
+        }
+        // It is an ordinary ESTABLISHED session.
+        fx.clock.advance(Duration::from_secs(TCP_EST_S - 1));
+        fx.nat.state().sweep();
+        assert_eq!(up(&mut fx, ACK), Ok(m));
+    }
+}
+
+/// From BOTH FIN RCV: a SYN from each side (either order) is a simultaneous
+/// open and gets TCP_EST; repeated IPv4 SYNs alone only refresh TCP_TRANS,
+/// under every filtering mode (RFC 5382 §4.3).
+#[test]
+fn closed_five_tuple_simultaneous_open_and_repeated_v4_syn() {
+    for f in ["address_dependent", "address_port_dependent", "endpoint_independent"] {
+        let f = format!("filtering = \"{f}\"");
+        for first_v6 in [Some(true), Some(false), None] {
+            let mut fx = fixture(&[("filtering = \"address_dependent\"", &f)]);
+            let s = sub(1, 1);
+            let v6 = |fx: &mut Fx, fl| run(fx, &tcp6(s, 40000, SERVER, 443, fl)).map(|p| tuple4(&p));
+            let m = v6(&mut fx, SYN).unwrap();
+            let v4 = |fx: &mut Fx, fl| run(fx, &tcp4(SERVER, 443, m.0, m.1, fl)).map(|_| ());
+            v4(&mut fx, SYN | ACK).unwrap();
+            v6(&mut fx, FIN | ACK).unwrap();
+            v4(&mut fx, FIN | ACK).unwrap();
+            let Some(first_v6) = first_v6 else {
+                for _ in 0..5 {
+                    fx.clock.advance(Duration::from_secs(200));
+                    fx.nat.state().sweep();
+                    assert_eq!(v4(&mut fx, SYN), Ok(()), "{f}");
+                }
+                fx.clock.advance(Duration::from_secs(TCP_TRANS_S + 1));
+                assert_eq!(v6(&mut fx, ACK).unwrap_err(), DropReason::TcpNoState, "{f}: never TCP_EST");
+                continue;
+            };
+            for side in [first_v6, !first_v6] {
+                if side { v6(&mut fx, SYN).map(|_| ()) } else { v4(&mut fx, SYN) }.unwrap();
+            }
+            fx.clock.advance(Duration::from_secs(TCP_EST_S - 1));
+            fx.nat.state().sweep();
+            assert_eq!(v6(&mut fx, ACK), Ok(m), "{f}, IPv6 first: {first_v6}");
+        }
+    }
+}
+
+/// Segments of the closed connection still do not extend its lifetime
+/// (SC-10), and a reopen that nobody answers ends after TCP_TRANS.
+#[test]
+fn closed_session_is_extended_by_a_new_syn_only() {
+    let mut fx = fixture(&[]);
+    let s = sub(1, 1);
+    let (a, p) = tuple4(&run(&mut fx, &tcp6(s, 40000, SERVER, 443, SYN)).unwrap());
+    run(&mut fx, &tcp4(SERVER, 443, a, p, SYN | ACK)).unwrap();
+    run(&mut fx, &tcp6(s, 40000, SERVER, 443, FIN | ACK)).unwrap();
+    run(&mut fx, &tcp4(SERVER, 443, a, p, FIN | ACK)).unwrap();
+    fx.clock.advance(Duration::from_secs(TCP_TRANS_S - 40));
+    for f in [ACK, FIN | ACK, SYN | ACK, RST] {
+        run(&mut fx, &tcp6(s, 40000, SERVER, 443, f)).unwrap();
+        run(&mut fx, &tcp4(SERVER, 443, a, p, f)).unwrap();
+    }
+    fx.clock.advance(Duration::from_secs(41));
+    assert_eq!(run(&mut fx, &tcp6(s, 40000, SERVER, 443, ACK)).unwrap_err(), DropReason::TcpNoState);
+
+    run(&mut fx, &tcp6(s, 40001, SERVER, 443, SYN)).unwrap();
+    let (a, p) = tuple4(&run(&mut fx, &tcp6(s, 40001, SERVER, 443, FIN | ACK)).unwrap());
+    run(&mut fx, &tcp4(SERVER, 443, a, p, SYN | ACK)).unwrap();
+    run(&mut fx, &tcp6(s, 40001, SERVER, 443, FIN | ACK)).unwrap();
+    run(&mut fx, &tcp4(SERVER, 443, a, p, FIN | ACK)).unwrap();
+    fx.clock.advance(Duration::from_secs(100));
+    run(&mut fx, &tcp6(s, 40001, SERVER, 443, SYN)).unwrap();
+    fx.clock.advance(Duration::from_secs(TCP_TRANS_S + 1));
+    assert_eq!(run(&mut fx, &tcp6(s, 40001, SERVER, 443, ACK)).unwrap_err(), DropReason::TcpNoState);
+}

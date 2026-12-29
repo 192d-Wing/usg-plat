@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use plat_audit::AuditSink;
+use plat_cluster::MemberId;
 use plat_common::config::{Filtering, FragmentsConfig, UdpZeroChecksum};
 use plat_common::{Clock, Config, Counter, Counters, DropReason, Ipv4Cidr, Ipv6Cidr};
 use plat_packet::{
@@ -25,7 +26,7 @@ use crate::frag::{Acct, FragKey, FragTable, Fwd, Kind, Reassembled, St};
 use crate::held::{HeldSynExpiry, SynMeta};
 use crate::ident::{IdentKey, IdentState};
 use crate::repl::ReplProducer;
-use crate::state::{ClusterSetup, Key4, Key6, Mapped, SessionOpts, State};
+use crate::state::{ClusterSetup, Key4, Key6, Mapped, SessionOpts, State, SteerHome};
 use crate::tcp::{self, Side};
 
 /// Result of processing one packet.
@@ -275,6 +276,11 @@ type R = Result<Out, DropReason>;
 /// compiled separately, so HA-off code carries no ownership checks.
 trait Mode {
     const SLICED: bool;
+    /// The packet came from another member through this node's steering
+    /// prefix. A mode, not a flag: the hit path of other packets is
+    /// unchanged, and code that could send a steered packet on again does
+    /// not exist (one hop, SC-5).
+    const STEERED: bool = false;
 }
 
 /// Legacy (static partition, no HA).
@@ -288,6 +294,14 @@ impl Mode for Legacy {
 
 impl Mode for SlicedPool {
     const SLICED: bool = true;
+}
+
+/// [`SlicedPool`] for a packet a peer steered here ([`Nat64::steered_in`]).
+struct SteeredPool;
+
+impl Mode for SteeredPool {
+    const SLICED: bool = true;
+    const STEERED: bool = true;
 }
 
 /// A locally generated ICMP error: `(type, code, rest-of-header)`, the drop
@@ -308,6 +322,57 @@ struct IcmpGen {
     inbound_unreachable: bool,
     param_problem: bool,
     source_route_failed: bool,
+}
+
+/// Hop Limit used up between this engine and the owner's: one step in each
+/// node's kernel. A packet with no more than this would be answered by a
+/// kernel on the way; with one more, the owner's engine answers it.
+const STEER_HOPS: u8 = 2;
+
+/// Steering prefixes of the cluster members (always /96, disjoint from the
+/// NAT64 prefix by validation).
+#[derive(Debug)]
+struct SteerPrefixes {
+    own: Option<Prefix6052>,
+    /// The other members' prefixes by member id.
+    peers: Box<[Option<Prefix6052>]>,
+}
+
+impl SteerPrefixes {
+    fn new(self_id: MemberId, list: &[(MemberId, Ipv6Cidr)]) -> Result<Option<Box<Self>>, String> {
+        let mut s = Self { own: None, peers: vec![None; plat_cluster::MAX_MEMBERS].into_boxed_slice() };
+        for (id, c) in list {
+            let p = Prefix6052::new(c.network(), c.prefix_len())
+                .filter(|p| p.prefix_len() == 96)
+                .ok_or_else(|| format!("invalid steering prefix {c}"))?;
+            if *id == self_id {
+                s.own = Some(p);
+            } else {
+                *s.peers.get_mut(usize::from(*id)).ok_or_else(|| format!("invalid member id {id}"))? = Some(p);
+            }
+        }
+        Ok((!list.is_empty()).then(|| Box::new(s)))
+    }
+}
+
+/// A packet to send to its subscriber's owner ([`Nat64::steer_out`]).
+/// Its header is a separate argument: a reference stored here would make the
+/// header escape in `outbound_v6` and slow down every packet.
+struct Steer {
+    /// An address of the subscriber.
+    sub: u128,
+    /// The packet is an ICMPv6 error: no error is sent about it.
+    is_err: bool,
+    home: SteerHome,
+    /// Drop reason when the packet cannot be sent on.
+    reason: DropReason,
+}
+
+/// Replaces the destination address of the IPv6 packet at `buf[start..]`.
+fn set_dst_v6(buf: &mut [u8], start: usize, dst: u128) -> Result<(), DropReason> {
+    let b = start.checked_add(24).and_then(|o| buf.get_mut(o..o.checked_add(16)?)).ok_or(DropReason::Malformed)?;
+    b.copy_from_slice(&dst.to_be_bytes());
+    Ok(())
 }
 
 /// The stateful NAT64 translator.
@@ -344,6 +409,8 @@ pub struct Nat64 {
     /// Source of locally generated ICMPv6 errors (`None`: the packet's
     /// synthesized destination).
     icmp_src6: Option<u128>,
+    /// Steering prefixes (HA with at least one `steer_prefix`).
+    steer: Option<Box<SteerPrefixes>>,
 }
 
 impl Nat64 {
@@ -352,7 +419,7 @@ impl Nat64 {
         if owned.is_empty() {
             return Err("this node owns no pool addresses".into());
         }
-        Self::build(cfg, State::new(cfg, owned, audit, clock), false)
+        Self::build(cfg, State::new(cfg, owned, audit, clock), None, false)
     }
 
     /// Cluster engine (`cluster.partition = "slices"`): the whole cluster
@@ -360,10 +427,11 @@ impl Nat64 {
     /// activates slices through [`State::adopt_slice`] /
     /// [`State::set_slice_state`].
     pub fn new_cluster(cfg: &Config, setup: ClusterSetup, audit: AuditSink, clock: Clock) -> Result<Self, String> {
-        Self::build(cfg, State::new_cluster(cfg, setup, audit, clock)?, true)
+        let steer = SteerPrefixes::new(setup.self_id, &setup.steer_prefixes)?;
+        Self::build(cfg, State::new_cluster(cfg, setup, audit, clock)?, steer, true)
     }
 
-    fn build(cfg: &Config, state: State, sliced: bool) -> Result<Self, String> {
+    fn build(cfg: &Config, state: State, steer: Option<Box<SteerPrefixes>>, sliced: bool) -> Result<Self, String> {
         let t = &cfg.translation;
         let prefix = Prefix6052::new(t.nat64_prefix.network(), t.nat64_prefix.prefix_len())
             .ok_or_else(|| format!("invalid RFC 6052 prefix {}", t.nat64_prefix))?;
@@ -394,6 +462,7 @@ impl Nat64 {
             frag_cfg: t.fragments.clone(),
             udp_zero_reassemble: t.fragments.udp_zero_checksum == UdpZeroChecksum::Reassemble,
             icmp_src6: t.icmp_source_v6.map(u128::from),
+            steer,
         })
     }
 
@@ -525,7 +594,12 @@ impl Nat64 {
     #[inline]
     fn dispatch<M: Mode>(&self, buf: &mut [u8], start: usize, len: usize, ctx: &mut WorkerCtx) -> R {
         match buf.get(start).map(|b| b >> 4) {
-            Some(6) => self.outbound_v6::<M>(buf, start, len, ctx),
+            Some(6) => match self.outbound_v6::<M>(buf, start, len, ctx) {
+                // Tested here, not in `outbound_v6`: there it cost the hit
+                // path about 5 % in cycles.
+                Err(DropReason::DstNotTranslatable) if M::SLICED => self.steered_or_drop::<M>(buf, start, len, ctx),
+                r => r,
+            },
             Some(4) => self.inbound_v4::<M>(buf, start, len, false, ctx),
             _ => Err(DropReason::Malformed),
         }
@@ -549,7 +623,8 @@ impl Nat64 {
     /// non-global pool (TEST-NET, 100.64/10, RFC 1918) still hairpins
     /// (RFC 6146 §3.8, RFC 4787 REQ-9). Config validation rejects
     /// never-translatable pools and the WKP with a non-global pool.
-    #[inline]
+    // Always: one more (cold) caller made it a call on the hit path too.
+    #[inline(always)]
     fn dst_forbidden(&self, a: u32) -> bool {
         crate::state::dst_forbidden_v4(a, self.deny_non_global_dst, &self.cluster_pool)
     }
@@ -602,7 +677,7 @@ impl Nat64 {
         let l4 = parse_l4(pkt, h.l4_off, h.total_len(), h.proto).map_err(|e| l4_err(e, h.frag.is_some()))?;
         let is_err = matches!(l4, L4::Icmp { ty, .. } if icmp::is_icmp6_error(ty));
         if h.hop_limit <= 1 {
-            return self.time_exceeded_v6(buf, start, len, &h, is_err, ctx);
+            return self.time_exceeded_v6::<M>(buf, start, len, &h, is_err, ctx);
         }
         if is_err {
             if h.frag.is_some() {
@@ -629,13 +704,13 @@ impl Nat64 {
             L4::Udp { csum: 0, .. } => return Err(DropReason::BadChecksum),
             L4::Udp { sport, dport, .. } => (proto::UDP, sport, dport, 0),
             L4::Icmp { ty: 128 | 129, .. } if h.frag.is_some() => {
-                return self.reasm_first_v6::<M>(buf, start, len, &h, ctx);
+                return self.reasm_echo_v6::<M>(buf, start, len, &h, ctx);
             }
             L4::Icmp { ty: 128 | 129, id, .. } => (proto::ICMP, id, 0, 0),
             L4::Icmp { .. } => return Err(DropReason::UnsupportedProto),
         };
         if h.frag.is_some() {
-            return self.outbound_first_frag::<M>(buf, start, &h, (p, sport, dport, flags), dst4, ctx);
+            return self.outbound_first_frag::<M>(buf, (start, len), &h, (p, sport, dport, flags), dst4, ctx);
         }
         // RFC 7915 §5.1: a packet of at most 1280 bytes (or one this worker
         // reassembled) is fragmented as IPv4; larger ones get Packet Too Big.
@@ -682,7 +757,7 @@ impl Nat64 {
         flags: u8,
         ctx: &mut WorkerCtx,
     ) -> Result<Mapped, DropReason> {
-        let mut m4 = self.state.bib_for(k6, create, &ctx.counters, &ctx.repl)?;
+        let mut m4 = self.bib::<M>(k6, create, ctx)?;
         // A mapping in a slice this node no longer serves (fenced, or
         // handed over) is never used (SC-24). The mapping carries its pool
         // index, so this is one load (PERF-002); no code in legacy mode.
@@ -693,11 +768,21 @@ impl Nat64 {
                 return Err(e);
             }
             // BIB expired between lookup and session update; recreate once.
-            m4 = self.state.bib_for(k6, create, &ctx.counters, &ctx.repl)?;
+            m4 = self.bib::<M>(k6, create, ctx)?;
             self.state.pool.check_idx_in(M::SLICED, m4.idx)?;
             self.session_out::<M>(m4.k4, (dst4, dport), flags, mirror, ctx)?;
         }
         Ok(m4)
+    }
+
+    /// BIB lookup or creation; the state is told when a peer sent the packet.
+    #[inline(always)]
+    fn bib<M: Mode>(&self, k6: Key6, create: bool, ctx: &WorkerCtx) -> Result<Mapped, DropReason> {
+        if M::STEERED {
+            self.state.bib_for_steered(k6, create, &ctx.counters, &ctx.repl)
+        } else {
+            self.state.bib_for(k6, create, &ctx.counters, &ctx.repl)
+        }
     }
 
     /// The outbound session update. Session hints exist only with a sliced
@@ -718,6 +803,186 @@ impl Nat64 {
         } else {
             self.state.outbound_mirror(k4, remote, flags, mirror, &ctx.counters)
         }
+    }
+
+    // ---- Steering between cluster members (POAM-017 (b)) ----------------
+
+    /// A packet whose IPv6 destination is not in the NAT64 prefix. If it is
+    /// in this node's own steering prefix, a peer sent it here: the NAT64
+    /// destination is restored and the packet takes the normal path once
+    /// more, with every check of a packet from the access side. `None`: not
+    /// a steered packet.
+    ///
+    /// Works in every steering mode, so peers can switch to `forward` one
+    /// at a time. One level deep: nothing is steered in [`SteeredPool`].
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - RFC 6052 §2.2 - the IPv4 address is taken from the /96 steering
+    ///   form and embedded in the NAT64 prefix again; the transport checksum
+    ///   is valid again with it
+    /// - NIST 800-53: SC-7, AC-4, SI-10 - client allow-list, destination
+    ///   policy and header validation run on the owner too; the sender is
+    ///   not trusted for them
+    /// - NIST 800-53: SI-4 - `cluster_steer_received`
+    #[cold]
+    #[inline(never)]
+    fn steered_in<M: Mode>(
+        &self,
+        buf: &mut [u8],
+        start: usize,
+        len: usize,
+        dst: u128,
+        ctx: &mut WorkerCtx,
+    ) -> Option<R> {
+        if !M::SLICED || M::STEERED {
+            return None;
+        }
+        if let Err(e) = self.restore_dst(buf, start, dst)? {
+            return Some(Err(e));
+        }
+        ctx.counters.inc(Counter::ClusterSteerReceived);
+        Some(self.outbound_v6::<SteeredPool>(buf, start, len, ctx))
+    }
+
+    /// [`Nat64::steered_in`] for a packet `outbound_v6` refused for its
+    /// destination, which leaves the packet as it came.
+    #[cold]
+    #[inline(never)]
+    fn steered_or_drop<M: Mode>(&self, buf: &mut [u8], start: usize, len: usize, ctx: &mut WorkerCtx) -> R {
+        let dst = buf.get(start..start + len).and_then(|p| parse_v6(p).ok()).map(|h| h.dst);
+        dst.and_then(|d| self.steered_in::<M>(buf, start, len, d, ctx)).unwrap_or(Err(DropReason::DstNotTranslatable))
+    }
+
+    /// Undoes [`Nat64::steer_out`]'s rewrite of destination `dst`; `None`
+    /// when it is not in this node's steering prefix.
+    fn restore_dst(&self, buf: &mut [u8], start: usize, dst: u128) -> Option<Result<(), DropReason>> {
+        let dst4 = self.steer.as_deref()?.own.as_ref()?.extract(dst)?;
+        Some(set_dst_v6(buf, start, self.prefix.embed(dst4)))
+    }
+
+    /// Sends the packet to `home`, the member owning its subscriber's port
+    /// block, by replacing the destination's NAT64 prefix with that member's
+    /// steering prefix (12 bytes when the NAT64 prefix is a /96, nothing
+    /// else changes). No state, no audit record: no address is assigned
+    /// here.
+    ///
+    /// Deviation (RFC 8200 §3, RFC 7915 §5.1): a translator does not send
+    /// IPv6 packets on with another destination. The members act as one
+    /// translator, and between them the packet is not a valid end-to-end
+    /// one: its transport checksum still covers the NAT64 destination
+    /// (RFC 8200 §8.1) and is wrong until the owner restores that address.
+    /// Host rules on the way that drop conntrack-invalid packets therefore
+    /// drop it. It also crosses two more hops (the kernels' forwarding on
+    /// both nodes), so translation costs four hops instead of two.
+    ///
+    /// An error from a router or kernel between the members would quote the
+    /// steering address, which the client cannot match to a flow. Where the
+    /// cause is known here, this node answers itself, about the packet as
+    /// the client sent it: a packet over `translation.ipv6_mtu`, which must
+    /// not exceed the MTU of the cluster path, and one whose Hop Limit ends
+    /// on the way to the owner's engine.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: CP-10, SC-5(2) - a planned slice move or a takeover
+    ///   does not cut off subscribers the network edge sends elsewhere
+    ///   (POAM-017 (b))
+    /// - NIST 800-53: SC-5 - a packet that was steered here is never sent
+    ///   on (`steer_loop`): one hop at most, one packet out per packet in
+    /// - NIST 800-53: AU-10, AU-12 - only the owner assigns and logs
+    ///   addresses; RFC 6146 §3.5 - session state stays on one node
+    /// - RFC 6052 §2.2 - only a destination the owner can rebuild from its
+    ///   IPv4 address is sent on (zero suffix)
+    /// - RFC 4443 §3.2, §3.3, RFC 8201 §3 - Packet Too Big and Time Exceeded
+    ///   name the client's own destination; none about an ICMPv6 error
+    ///   (§2.4(e)); rate-limited (§2.4(f), SC-5)
+    // POAM: POAM-049 packets between members are neither encrypted,
+    // integrity-protected nor authenticated (SC-8, IA-3); they need an
+    // isolated cluster network.
+    #[cold]
+    #[inline(never)]
+    fn steer_out<M: Mode>(
+        &self,
+        buf: &mut [u8],
+        start: usize,
+        len: usize,
+        h: &Ipv6Hdr,
+        Steer { sub, is_err, home, reason: e }: Steer,
+        ctx: &mut WorkerCtx,
+    ) -> R {
+        let to = match home {
+            SteerHome::Member(m) => m,
+            SteerHome::Moving => return Err(DropReason::ClusterFenced),
+            SteerHome::Here => return Err(e),
+        };
+        if M::STEERED {
+            self.state.steer_loop(sub, &ctx.counters, ctx.repl.as_ref());
+            return Err(DropReason::SteerLoop);
+        }
+        // A datagram reassembled here is not a packet the edge sent: its
+        // fragments were kept because the subscriber was not elsewhere then.
+        // Fragmented ICMPv6 errors end here too; a conforming sender keeps
+        // errors within 1280 bytes and does not fragment them.
+        if ctx.reassembled {
+            return Err(e);
+        }
+        let peer = self.steer.as_deref().and_then(|s| s.peers.get(usize::from(to))).and_then(Option::as_ref);
+        let (Some(peer), Some(dst4)) = (peer, self.prefix.extract(h.dst)) else { return Err(e) };
+        if self.prefix.embed(dst4) != h.dst {
+            return Err(e);
+        }
+        let first = h.frag.is_none_or(|f| f.is_first());
+        let err = if h.hop_limit <= STEER_HOPS {
+            // Not about a non-first fragment, as in `outbound_nonfirst`.
+            let quiet = is_err || !first || !self.icmp_gen.time_exceeded;
+            let sent = Some(Counter::IcmpTimeExceededSent);
+            Some((quiet, LocalErr { msg: (3, 0, 0), reason: DropReason::HopLimit, sent }))
+        } else if h.total_len() > usize::from(self.mtu6) {
+            // A non-first ICMPv6 fragment may belong to an error.
+            let quiet = is_err || (!first && h.proto == proto::ICMPV6);
+            Some((quiet, LocalErr { msg: (2, 0, u32::from(self.mtu6)), reason: DropReason::TooBig, sent: None }))
+        } else {
+            None
+        };
+        match err {
+            Some((true, e)) => return Err(e.reason),
+            // Not an error, so the source is a client (checked before).
+            Some((false, e)) => return self.local_error_v6(buf, start, len, h, e, ctx),
+            None => {}
+        }
+        set_dst_v6(buf, start, peer.embed(dst4))?;
+        ctx.counters.inc(Counter::ClusterSteerForwarded);
+        Ok(Out::Pkt(start, len))
+    }
+
+    /// A fragment of a client's datagram, before it touches the fragment
+    /// table: sent to the owner as it is when the subscriber is unknown here
+    /// and homed on another member, so every fragment of a datagram takes
+    /// the same way without state. `None`: process it here.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - NIST 800-53: SC-7 - client source and destination policy first, for
+    ///   every fragment
+    /// - RFC 8200 §4.5 - fragments are not reassembled between the members
+    fn steer_fragment<M: Mode>(
+        &self,
+        buf: &mut [u8],
+        start: usize,
+        len: usize,
+        h: &Ipv6Hdr,
+        ctx: &mut WorkerCtx,
+    ) -> Option<R> {
+        if !M::SLICED || !self.state.forwards() || !self.is_client(h.src) {
+            return None;
+        }
+        if self.prefix.extract(h.dst).is_none_or(|d| self.dst_forbidden(d)) {
+            return None;
+        }
+        let home = self.state.steer_target_unknown(h.src);
+        // Moving: the first fragment is refused when it asks for a mapping.
+        matches!(home, SteerHome::Member(_)).then(|| {
+            let s = Steer { sub: h.src, is_err: false, home, reason: DropReason::Missteered };
+            self.steer_out::<M>(buf, start, len, h, s, ctx)
+        })
     }
 
     /// An IPv6 packet of at most 1280 bytes (or a reassembled datagram)
@@ -849,7 +1114,7 @@ impl Nat64 {
     /// - NIST 800-53: SC-5 - rate-limited, client sources only
     #[cold]
     #[inline(never)]
-    fn time_exceeded_v6(
+    fn time_exceeded_v6<M: Mode>(
         &self,
         buf: &mut [u8],
         start: usize,
@@ -858,6 +1123,10 @@ impl Nat64 {
         is_err: bool,
         ctx: &mut WorkerCtx,
     ) -> R {
+        // Restored first, so the error names the address the client used.
+        if let Some(r) = self.steered_in::<M>(buf, start, len, h.dst, ctx) {
+            return r;
+        }
         if !self.icmp_gen.time_exceeded || is_err || !self.is_client(h.src) || self.prefix.extract(h.dst).is_none() {
             return Err(DropReason::HopLimit);
         }
@@ -893,6 +1162,16 @@ impl Nat64 {
         e: DropReason,
         ctx: &mut WorkerCtx,
     ) -> R {
+        if M::SLICED {
+            let home = match e {
+                DropReason::Missteered | DropReason::TcpNoState => self.state.steer_target(h.src),
+                _ => SteerHome::Here,
+            };
+            if home != SteerHome::Here {
+                let s = Steer { sub: h.src, is_err: false, home, reason: e };
+                return self.steer_out::<M>(buf, start, len, h, s, ctx);
+            }
+        }
         let exhausted = match e {
             DropReason::PortExhausted => !M::SLICED,
             DropReason::SubscriberLimit
@@ -1236,7 +1515,7 @@ impl Nat64 {
     fn outbound_first_frag<M: Mode>(
         &self,
         buf: &mut [u8],
-        start: usize,
+        (start, len): (usize, usize),
         h: &Ipv6Hdr,
         (p, sport, dport, flags): (u8, u16, u16, u8),
         dst4: u32,
@@ -1250,6 +1529,9 @@ impl Nat64 {
         }
         frag_bounds(f, h.l4_len())?;
         ctx.counters.inc(Counter::FragmentsInV6);
+        if let Some(r) = self.steer_fragment::<M>(buf, start, len, h, ctx) {
+            return r;
+        }
         let now = self.state.now_ms();
         let i = ctx.ftab.get_or_insert(&key6(h, f), now, &ctx.counters)?;
         let acct = ctx.ftab.account(i, 0, h.l4_len(), f.more, &ctx.counters)?;
@@ -1440,7 +1722,9 @@ impl Nat64 {
     ///
     /// COMPLIANCE MAPPING:
     /// - RFC 6146 §3.4, RFC 7915 §5.1 - non-first fragment translation
-    /// - RFC 4443 §2.4(e) - no ICMP error is generated for it
+    /// - RFC 4443 §3.3 - no Time Exceeded about it: this translator's choice,
+    ///   §2.4(e) does not exclude non-first fragments. `steer_out` does send
+    ///   Packet Too Big about one
     /// - NIST 800-53: SC-24 - the slice is re-checked per fragment
     #[cold]
     #[inline(never)]
@@ -1452,6 +1736,9 @@ impl Nat64 {
         h: &Ipv6Hdr,
         ctx: &mut WorkerCtx,
     ) -> R {
+        if let Some(r) = self.steered_in::<M>(buf, start, len, h.dst, ctx) {
+            return r;
+        }
         let f = h.frag.ok_or(DropReason::Malformed)?;
         let replay = std::mem::take(&mut ctx.replay);
         if !replay {
@@ -1478,6 +1765,9 @@ impl Nat64 {
             }
             if self.prefix.extract(h.dst).is_none() {
                 return Err(DropReason::DstNotTranslatable);
+            }
+            if let Some(r) = self.steer_fragment::<M>(buf, start, len, h, ctx) {
+                return r;
             }
             return self.hold(&key, f, plen, (start, start + len), buf, ctx);
         };
@@ -1661,6 +1951,17 @@ impl Nat64 {
         self.reasm_first::<M>(key6(h, f), f, &hdr, payload, buf, ctx)
     }
 
+    /// First fragment of an ICMPv6 echo message: sent to the subscriber's
+    /// owner as it is, or reassembled here.
+    #[cold]
+    #[inline(never)]
+    fn reasm_echo_v6<M: Mode>(&self, buf: &mut [u8], start: usize, len: usize, h: &Ipv6Hdr, ctx: &mut WorkerCtx) -> R {
+        if let Some(r) = self.steer_fragment::<M>(buf, start, len, h, ctx) {
+            return r;
+        }
+        self.reasm_first_v6::<M>(buf, start, len, h, ctx)
+    }
+
     /// First fragment of a fragmented ICMPv6 error: reassembled only when it
     /// quotes a packet sent to a client address, and a client sender only
     /// reports about its own subscriber prefix (the checks
@@ -1671,6 +1972,9 @@ impl Nat64 {
     #[cold]
     #[inline(never)]
     fn reasm_error_v6<M: Mode>(&self, buf: &mut [u8], start: usize, len: usize, h: &Ipv6Hdr, ctx: &mut WorkerCtx) -> R {
+        if let Some(r) = self.steered_in::<M>(buf, start, len, h.dst, ctx) {
+            return r;
+        }
         // Quoted IPv6 destination: ICMPv6 header (8) + offset 24.
         let q = start + h.l4_off + 8 + 24;
         let idst = buf.get(q..q + 16).and_then(|b| <[u8; 16]>::try_from(b).ok()).map(u128::from_be_bytes);
@@ -1802,6 +2106,12 @@ impl Nat64 {
         if self.prefix.contains(h.src) {
             return Err(DropReason::SrcNotAllowed);
         }
+        // A steered error quotes the original NAT64 address: the outer one
+        // is restored first so that the two match below.
+        if let Some(r) = self.steered_in::<M>(buf, start, len, h.dst, ctx) {
+            return r;
+        }
+        let pkt = buf.get(start..start + len).ok_or(DropReason::Malformed)?;
         let (mut ih, il4) = quoted_v6(pkt, &h).map_err(from_xlat)?;
         // Quoted: src = synthesized server, dst = subscriber. The error must
         // be addressed to the quoted packet's source.
@@ -1831,8 +2141,9 @@ impl Nat64 {
                     L4::Udp { sport, dport, .. } => (proto::UDP, sport, dport),
                     L4::Icmp { id, .. } => (proto::ICMP, id, id),
                 };
-                let k4 =
-                    self.state.lookup6(Key6 { proto: p, addr: ih.dst, port: q_dport }).ok_or(DropReason::NoBinding)?;
+                let Some(k4) = self.state.lookup6(Key6 { proto: p, addr: ih.dst, port: q_dport }) else {
+                    return self.steer_error::<M>(buf, start, len, &h, (ih.dst, DropReason::NoBinding), ctx);
+                };
                 self.state.pool.check_addr(k4.addr)?;
                 let remote = if p == proto::ICMP { (server4, 0) } else { (server4, q_sport) };
                 if !self.state.has_session(k4, remote) {
@@ -1849,9 +2160,10 @@ impl Nat64 {
                 let f = ih.frag.ok_or(DropReason::Malformed)?;
                 let key = FragKey { src: ih.src, dst: ih.dst, id: f.id, proto: ih.proto, kind: Kind::Sent6 };
                 let now = self.state.now_ms();
-                let i = ctx.ftab.find(&key, now, &ctx.counters).ok_or(DropReason::IcmpQuoteUnmatched)?;
-                let Some(St::Pass(Fwd::Sent6 { pool, idx })) = ctx.ftab.state(i) else {
-                    return Err(DropReason::IcmpQuoteUnmatched);
+                let sent = ctx.ftab.find(&key, now, &ctx.counters).and_then(|i| ctx.ftab.state(i));
+                let Some(St::Pass(Fwd::Sent6 { pool, idx })) = sent else {
+                    let e = DropReason::IcmpQuoteUnmatched;
+                    return self.steer_error::<M>(buf, start, len, &h, (ih.dst, e), ctx);
                 };
                 self.state.pool.check_idx_in(M::SLICED, idx)?;
                 (pool, Map4 { src: server4, dst: pool, sport: 0, dport: 0 })
@@ -1868,6 +2180,30 @@ impl Nat64 {
         let n = icmp6_err_to_v4(pkt, &h, &ih, (k4, server4), &inner, ident, self.mtu4, self.mtu6, &mut ctx.scratch)
             .map_err(from_xlat)?;
         Self::emit_scratch(buf, start, n, ctx, Counter::IcmpErrorsTranslated)
+    }
+
+    /// An ICMPv6 error about a flow this node does not have (it passed the
+    /// checks of [`Nat64::icmp6_error`] before the lookup): sent to the
+    /// owner of the subscriber the quoted packet was addressed to, else
+    /// dropped with `reason`.
+    ///
+    /// COMPLIANCE MAPPING:
+    /// - RFC 8201, RFC 4443 §3.2 - path MTU discovery works for a
+    ///   subscriber homed on another member, whichever node the router's
+    ///   error reaches
+    #[cold]
+    #[inline(never)]
+    fn steer_error<M: Mode>(
+        &self,
+        buf: &mut [u8],
+        start: usize,
+        len: usize,
+        h: &Ipv6Hdr,
+        (sub, reason): (u128, DropReason),
+        ctx: &mut WorkerCtx,
+    ) -> R {
+        let home = if M::SLICED { self.state.steer_target(sub) } else { SteerHome::Here };
+        self.steer_out::<M>(buf, start, len, h, Steer { sub, is_err: true, home, reason }, ctx)
     }
 
     /// ICMPv4 error about a packet we previously translated v6→v4.
@@ -1974,6 +2310,7 @@ mod tests {
             slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
             self_id: 1,
             steering: SteeringMode::Drop,
+            steer_prefixes: Vec::new(),
             directory: Arc::new(Directory::new(16, 1000)),
             tcp_adopt_secs: 300,
             session_hints: true,
@@ -1983,6 +2320,143 @@ mod tests {
         };
         let (sink, _rx) = AuditSink::bounded(16);
         Nat64::new_cluster(&cfg, setup, sink, Clock::new()).unwrap()
+    }
+
+    const SUB: u128 = 0x2001_0db8_0100_0001_0000_0000_0000_0001;
+
+    /// Member `id` of a two-member `forward` cluster with NAT64 prefix
+    /// `nat64`; every slice belongs to the other member, where [`SUB`] is
+    /// homed.
+    fn sender(nat64: &str, id: MemberId) -> (Nat64, WorkerCtx) {
+        let t = include_str!("../../../config/platd.example.toml")
+            .replace("192.0.2.0/24", "192.0.2.0/30")
+            .replace("table_shards = 1024", "table_shards = 1")
+            .replace("allow_non_global_destinations = false", "allow_non_global_destinations = true")
+            .replace("nat64_prefix = \"64:ff9b:1::/96\"", &format!("nat64_prefix = \"{nat64}\""));
+        let cfg = Config::from_toml(&t).unwrap();
+        let setup = ClusterSetup {
+            slices: SliceMap::new(&cfg.nat64.pool, 32).unwrap(),
+            self_id: id,
+            steering: SteeringMode::Forward,
+            steer_prefixes: vec![
+                (0, "2001:db8:5e:1::/96".parse().unwrap()),
+                (1, "2001:db8:5e:2::/96".parse().unwrap()),
+            ],
+            directory: Arc::new(Directory::new(1, 1000)),
+            tcp_adopt_secs: 300,
+            session_hints: false,
+            udp_hints: None,
+            quarantine_secs: 600,
+            reserve_ahead: 2,
+        };
+        let (sink, _rx) = AuditSink::bounded(16);
+        let n = Nat64::new_cluster(&cfg, setup, sink, Clock::new()).unwrap();
+        let peer = 1 - id;
+        n.state().set_slice_owners(&[Some(peer); 4]);
+        let home = crate::repl::Home { node: peer, slice: 0 };
+        assert!(n.state().directory().unwrap().insert(SUB & !u128::from(u64::MAX), home));
+        let ctx = n.new_worker(Arc::new(Counters::default()), 1);
+        (n, ctx)
+    }
+
+    const NAT64: [&str; 6] = [
+        "fd00:64::/32",
+        "fd00:64:100::/40",
+        "fd00:64:1::/48",
+        "fd00:64:1:100::/56",
+        "fd00:64:1:1::/64",
+        "64:ff9b:1::/96",
+    ];
+
+    /// An IPv6 packet from [`SUB`]: UDP, TCP (SYN or not), echo, or a
+    /// fragment, with an arbitrary payload.
+    fn packet(dst: u128, kind: u8, hop: u8, sport: u16, body: &[u8]) -> Vec<u8> {
+        let l4 = match kind {
+            0 => proto::UDP,
+            1 | 2 => proto::TCP,
+            3 => proto::ICMPV6,
+            _ => proto::FRAGMENT,
+        };
+        let mut p = vec![0u8; 40 + 20 + body.len() / 8 * 8];
+        let plen = (p.len() - 40) as u16;
+        write_v6_header(&mut p, 0, plen, l4, hop.max(3), SUB, dst);
+        p[60..].copy_from_slice(&body[..body.len() / 8 * 8]);
+        p[40..42].copy_from_slice(&sport.to_be_bytes());
+        p[43] = 53;
+        match kind {
+            0 => p[46] = 1,
+            1 => p[53] = tcp::SYN,
+            2 => p[53] = tcp::ACK,
+            3 => p[40] = 128,
+            _ => {
+                // The last fragment, offset 8.
+                p[40] = proto::UDP;
+                p[42..44].copy_from_slice(&(1u16 << 3).to_be_bytes());
+            }
+        }
+        p
+    }
+
+    proptest::proptest! {
+        /// RFC 6052 §2.2: rewrite, then restore, gives the same bytes for
+        /// every NAT64 prefix length, and in between only the destination
+        /// differs. A destination with a non-zero suffix is never sent on.
+        #[test]
+        fn steer_rewrite_then_restore_is_identical(
+            len in 0usize..6, kind in 0u8..5, hop: u8, sport: u16, dst4 in 0x0100_0000u32..0x0a00_0000,
+            body in proptest::collection::vec(0u8.., 0..64), suffix in 0u32..3,
+        ) {
+            let ((a, mut ctx), (b, _)) = (sender(NAT64[len], 0), sender(NAT64[len], 1));
+            // Bits after the embedded address exist below /96 only.
+            let bad = suffix == 1 && len < 5;
+            let pkt = packet(a.prefix.embed(dst4) | u128::from(bad), kind, hop, sport, &body);
+            let mut buf = vec![0u8; HEADROOM + pkt.len() + 64];
+            buf[HEADROOM..HEADROOM + pkt.len()].copy_from_slice(&pkt);
+            let v = a.process(&mut buf, HEADROOM, pkt.len(), &mut ctx);
+            if bad {
+                proptest::prop_assert!(!matches!(v, Verdict::Forward { .. }), "{v:?}");
+                return Ok(());
+            }
+            proptest::prop_assert_eq!(v, Verdict::Forward { start: HEADROOM, len: pkt.len() });
+            let out = &buf[HEADROOM..HEADROOM + pkt.len()];
+            proptest::prop_assert_eq!((&out[..24], &out[40..]), (&pkt[..24], &pkt[40..]));
+            let dst = plat_packet::be128(out, 24);
+            proptest::prop_assert_eq!(dst, 0x2001_0db8_005e_0002_0000_0000_0000_0000 | u128::from(dst4));
+            proptest::prop_assert_eq!(b.restore_dst(&mut buf, HEADROOM, dst), Some(Ok(())));
+            proptest::prop_assert_eq!(&buf[HEADROOM..HEADROOM + pkt.len()], &pkt[..]);
+        }
+
+        /// SI-10: damaged packets, at the NAT64 or the steering prefix,
+        /// never panic, and what leaves for a peer is the input with
+        /// another destination, never at this node's own prefix.
+        #[test]
+        fn steering_never_panics_on_malformed_input(
+            len in 0usize..6, kind in 0u8..5, steered: bool, cut in 0usize..140,
+            body in proptest::collection::vec(0u8.., 0..80),
+            hits in proptest::collection::vec((0usize..120, 0u8..), 0..6),
+        ) {
+            let (n, mut ctx) = sender(NAT64[len], 0);
+            let dst = if steered { 0x2001_0db8_005e_0001_0000_0000_0808_0808 } else { n.prefix.embed(0x0808_0808) };
+            let mut pkt = packet(dst, kind, 64, 9, &body);
+            for (i, v) in hits {
+                if let Some(x) = pkt.get_mut(i) {
+                    *x = v;
+                }
+            }
+            pkt.truncate(cut.max(1));
+            // No slack behind the packet: a read past it would panic.
+            let mut buf = vec![0u8; HEADROOM + pkt.len()];
+            buf[HEADROOM..].copy_from_slice(&pkt);
+            if let Verdict::Forward { start: HEADROOM, len } = n.process(&mut buf, HEADROOM, pkt.len(), &mut ctx)
+                && buf[HEADROOM] >> 4 == 6
+                && ctx.counters.get(Counter::ClusterSteerForwarded) == 1
+            {
+                proptest::prop_assert!(!steered || plat_packet::be128(&pkt, 24) != dst, "a second hop");
+                let out = &buf[HEADROOM..HEADROOM + len];
+                proptest::prop_assert_eq!((&out[..24], &out[40..]), (&pkt[..24], &pkt[40..]));
+                proptest::prop_assert_eq!(plat_packet::be128(out, 24) >> 32, 0x2001_0db8_005e_0002_0000_0000);
+            }
+        }
     }
 
     /// SEC-003 / NIST-001: the restore check is the outbound destination

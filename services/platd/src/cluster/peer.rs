@@ -423,6 +423,13 @@ impl Net {
         self.degraded_until.lock().is_some_and(|t| Instant::now() < t)
     }
 
+    /// Number of the current connection to `id` (`None`: down). It changes
+    /// with every reconnect, before the first frame can be queued on it.
+    pub fn link_gen(&self, id: MemberId) -> Option<u64> {
+        let s = self.slots.get(usize::from(id)).filter(|s| s.up.load(Ordering::Acquire))?;
+        Some(s.gen_.load(Ordering::Acquire))
+    }
+
     /// Queues `msg` for `to`: membership messages on the control queue,
     /// everything else (replication, and `HandoverFence`, which must follow
     /// the slice's last records) on the data queue. `false` when `to` is
