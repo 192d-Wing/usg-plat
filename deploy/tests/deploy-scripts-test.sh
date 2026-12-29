@@ -76,6 +76,8 @@ case "$1 $2" in
         echo "$3 proto $7 scope link" >>"$STATE/r.tmp"
         mv "$STATE/r.tmp" "$STATE/routes$fam" ;;
     "route show") cat "$STATE/routes$fam" 2>/dev/null || true ;;
+    # One line per destination in $STATE/routeget, else unreachable.
+    "route get") grep "^$3 " "$STATE/routeget" 2>/dev/null || { echo "RTNETLINK answers: Network is unreachable" >&2; exit 2; } ;;
     *) echo "ip stub: unsupported: $*" >&2; exit 2 ;;
 esac
 STUB
@@ -87,6 +89,8 @@ echo "nft $*" >>"$STATE/calls"
 case "$*" in
     "-c -f "*) [ -s "$3" ] ;;
     "-f "*) cp "$2" "$STATE/loaded.nft" ;;
+    # The table just loaded and those of other programs.
+    "list ruleset") cat "$STATE/loaded.nft" "$STATE/foreign.nft" 2>/dev/null; exit 0 ;;
     "list chain inet plat forward") [ -f "$STATE/loaded.nft" ] ;;
     "list table inet plat")
         [ -f "$STATE/loaded.nft" ] || exit 1
@@ -146,6 +150,20 @@ STUB
 cat >"$BIN/chmod" <<'STUB'
 #!/bin/sh
 echo "chmod $*" >>"$STATE/calls"
+# Real modes for the nftables drop-in directory (VM-1).
+case "$2" in */nftables.d | */nftables.d/*) exec /bin/chmod "$@" ;; esac
+STUB
+cat >"$BIN/setpriv" <<'STUB'
+#!/bin/sh
+# `setpriv --reuid U --regid G --init-groups -- test -r FILE` for an account
+# that is neither owner nor in the group: FILE needs o+r, its directory o+x.
+# $STATE/svc.reads: the account can read it by other means; svc.never: not at all.
+echo "setpriv $*" >>"$STATE/calls"
+[ "$1 $3 $5 $6 $7 $8" = "--reuid --regid --init-groups -- test -r" ] || exit 127
+[ ! -f "$STATE/svc.reads" ] || exit 0
+[ ! -f "$STATE/svc.never" ] || exit 1
+case "$(ls -ld "$(dirname "$9")")" in ?????????[xt]*) ;; *) exit 1 ;; esac
+case "$(ls -l "$9")" in ???????r*) ;; *) exit 1 ;; esac
 STUB
 /bin/chmod 0755 "$BIN"/*
 
@@ -157,7 +175,7 @@ TMPFILES=$ROOT/deploy/systemd/plat.tmpfiles.conf
 run_setup() {
     PATH="$BIN:$PATH" STATE=$STATE PLAT_TEST_MODE=1 PLATD=$1 PLAT_SYSFS=$WORK/sys PLAT_USER=$ME \
         PLAT_NFT_RULES=$RULES PLAT_NFT_CONF=$WORK/etc/nftables.conf \
-        PLAT_LOG_DIR=$WORK/log PLAT_TMPFILES_CONF=$TMPFILES sh "$SETUP" "$CONFIG"
+        PLAT_LOG_DIR=$WORK/log PLAT_TMPFILES_CONF=$TMPFILES sh "$SETUP" "${2:-$CONFIG}"
 }
 
 mkdir -p "$WORK/etc" "$WORK/log/rotated" "$WORK/sys"
@@ -342,6 +360,253 @@ PLAT_POOL_ALL=192.0.2.0/24
 $bad"
     if run_setup "$WORK/fake-platd" >/dev/null 2>&1; then fail "guard input accepted: $bad"; else pass "guard input rejected: $(echo "$bad" | tr '\n' ' ')"; fi
 done
+
+# --- 3d. steering prefixes (cluster.members.steer_prefix, POAM-017 (b)) -------
+if echo "$env_out" | grep -qx 'PLAT_STEER_PREFIX=' && echo "$env_out" | grep -qx 'PLAT_STEER_PEERS=' && echo "$env_out" | grep -qx 'PLAT_IPV6_MTU=1500' && echo "$env_out" | grep -qx 'PLAT_STEER_FORWARD=0'; then
+    pass "check-config env output has empty PLAT_STEER_PREFIX and PLAT_STEER_PEERS, PLAT_STEER_FORWARD=0 and PLAT_IPV6_MTU"
+else
+    fail "check-config env output lacks PLAT_STEER_PREFIX / PLAT_STEER_PEERS / PLAT_STEER_FORWARD / PLAT_IPV6_MTU"
+fi
+MODEL=$ROOT/deploy/tests/nftguard/model.py
+# verdict <iif> <oif> <src> <dst> [icmpv6 type]: of the policy just loaded.
+verdict() { python3 -I "$MODEL" "$STATE/loaded.nft" "$@" 2>&1 || true; }
+# expect <accept|drop> <description> <verdict arguments>
+expect() {
+    want=$1
+    what=$2
+    shift 2
+    got=$(verdict "$@")
+    if [ "$got" = "$want" ]; then pass "steering policy: $what: $want"; else fail "steering policy: $what: $got, want $want"; fi
+}
+steer_rules() { sed -n '/"plat-steer-/s/^ *//p' "$RULES"; }
+# steer_setup <hairpin> <cluster interfaces> <own prefix> <peer prefixes>
+sbase=$(echo "$env_out" | grep -Ev '^PLAT_(CLUSTER_HA|CROSS_NODE_HAIRPIN|CLUSTER_IFACES|STEER_PREFIX|STEER_PEERS)=')
+steer_setup() {
+    fake "$sbase
+PLAT_CLUSTER_HA=1
+PLAT_CROSS_NODE_HAIRPIN=$1
+PLAT_CLUSTER_IFACES=$2
+PLAT_STEER_PREFIX=$3
+PLAT_STEER_PEERS=$4"
+    : >"$STATE/calls"
+    run_setup "$WORK/fake-platd" >"$WORK/out" 2>&1
+}
+OWN=2001:db8:5e:1::/96
+PEERS="2001:db8:5e:2::/96 2001:db8:5e:3::/96"
+fake "$env_out"
+run_setup "$WORK/fake-platd" >"$WORK/out" 2>&1 || fail "setup without steering: $(cat "$WORK/out")"
+if [ -z "$(steer_rules)" ] && ! grep -qi steer "$RULES" && ! grep -q 'route get' "$STATE/calls" && [ ! -s "$WORK/out" ]; then
+    pass "no steering prefix: no steering rules, route checks or warnings"
+else fail "steering output without a prefix: $(steer_rules) $(cat "$WORK/out")"; fi
+cp "$RULES" "$WORK/plain.nft"
+
+mkdir -p "$WORK/sys/eth1" "$WORK/sys/bond0.20" "$WORK/sys/eth0"
+echo 1500 >"$WORK/sys/eth1/mtu"
+echo 9000 >"$WORK/sys/bond0.20/mtu"
+echo 1500 >"$WORK/sys/eth0/mtu"
+good_routes() {
+    printf '%s\n' '2001:db8:5e:2:: from :: via fe80::2 dev eth1 proto static src fd00::1 metric 1024 pref medium' \
+        '2001:db8:5e:3:: from :: via fe80::3 dev bond0.20 proto bgp src fd00::1 metric 20 mtu lock 1500 pref medium' >"$STATE/routeget"
+}
+good_routes
+# Upgrade step 2: prefixes and interfaces set, cross-node hairpin off.
+if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ ! -s "$WORK/out" ]; then
+    pass "steering prefix and cluster interfaces accepted without cross-node hairpin, no warning"
+else fail "steering setup: $(cat "$WORK/out")"; fi
+# The same file is the fixture of the platd start gate's unit tests.
+if steer_rules | cmp -s - "$ROOT/deploy/tests/nftguard/steer-rules.nft"; then
+    pass "steering rules are the ones the platd start gate expects"
+else fail "steering rules differ from steer-rules.nft: $(steer_rules)"; fi
+if grep -v -e '"plat-steer-' -e '# Steered packets from' -e '# Packets steered to' "$RULES" | cmp -s - "$WORK/plain.nft"; then
+    pass "steering changes no other rule (pool guard still covers every interface)"
+else fail "steering changed other rules"; fi
+if [ "$(sort "$STATE/routes6")" = "$(printf '%s\n' "$OWN proto boot scope link" "64:ff9b:1::/96 proto boot scope link" | sort)" ]; then
+    pass "own steering prefix routed to the TUN"
+else fail "IPv6 routes with steering: $(cat "$STATE/routes6")"; fi
+C=2001:db8:100::1
+S=2001:db8:5e:1::c633:6401
+P=2001:db8:5e:3::c633:6401
+R=2001:db8:ffff::1
+expect accept "steered client packet from a cluster interface" eth1 plat0 $C $S
+expect accept "steered client packet from the second cluster interface" bond0.20 plat0 $C $S
+expect drop "steered client packet from a non-cluster interface" eth0 plat0 $C $S
+expect drop "steered packet from a non-client" eth1 plat0 $R $S
+for t in destination-unreachable packet-too-big time-exceeded parameter-problem; do
+    expect accept "steered ICMPv6 $t from a router" eth1 plat0 $R $S $t
+    expect drop "steered ICMPv6 $t from a non-cluster interface" eth0 plat0 $R $S $t
+    expect accept "ICMPv6 $t steered to a peer" plat0 eth1 $R $P $t
+    expect drop "ICMPv6 $t steered out of a non-cluster interface" plat0 eth0 $R $P $t
+done
+expect drop "ICMPv6 echo from a non-client" eth1 plat0 $R $S echo-request
+expect accept "client packet steered to a peer" plat0 eth1 $C $P
+expect drop "client packet steered out of a non-cluster interface" plat0 eth0 $C $P
+expect drop "non-client packet steered to a peer" plat0 eth1 $R $P
+expect drop "transit from a client to a peer's steering prefix" eth0 eth1 $C $P
+expect drop "transit between cluster interfaces to a peer's steering prefix" eth1 bond0.20 $C $P
+expect drop "a peer's steering prefix into the TUN" eth1 plat0 $C $P
+expect accept "client packet to the NAT64 prefix from any interface" eth0 plat0 $C 64:ff9b:1::c633:6401
+expect accept "translated packet back to a client" plat0 eth0 64:ff9b:1::c633:6401 $C
+expect drop "pool source from a cluster interface with hairpin off" eth1 plat0 192.0.2.7 192.0.2.9
+expect accept "IPv4 to the pool" eth0 plat0 198.51.100.1 192.0.2.9
+
+# Both users of the cluster interfaces together; one interface, one peer.
+if steer_setup 1 "eth1" "$OWN" "2001:db8:5e:2::/96" && grep -Fq 'oifname "plat0" iifname != { "eth1" } ip saddr' "$RULES"; then
+    pass "steering together with cross-node hairpin"
+else fail "steering with hairpin: $(cat "$WORK/out")"; fi
+expect accept "pool source from a cluster interface with hairpin on" eth1 plat0 192.0.2.7 192.0.2.9
+expect drop "pool source from another interface with hairpin on" eth0 plat0 192.0.2.7 192.0.2.9
+
+# A prefix without cluster interfaces: nothing accepted or routed, a warning.
+if steer_setup 0 "" "$OWN" "$PEERS" && grep -q 'warning: steer_prefix 2001:db8:5e:1::/96 is set without translation.cluster_interfaces' "$WORK/out" &&
+    [ -z "$(steer_rules)" ] && ! grep -q "$OWN" "$STATE/routes6"; then
+    pass "steering prefix without cluster interfaces: no rule, no route, a warning"
+else fail "steering prefix without cluster interfaces: $(cat "$WORK/out")"; fi
+expect drop "steered client packet without cluster interfaces" eth1 plat0 $C $S
+# Only the peers have a prefix (roll-out under way).
+if steer_setup 0 "eth1" "" "$PEERS" && [ -z "$(steer_rules)" ] && [ ! -s "$WORK/out" ]; then
+    pass "peer prefixes without an own prefix: no steering rules"
+else fail "peer prefixes only: $(cat "$WORK/out")"; fi
+
+# Routes to the peers: warnings, never a refused start.
+route_warns() {
+    if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ "$(grep -c 'warning:' "$WORK/out")" = 1 ] && grep -q "$2" "$WORK/out" &&
+        grep -q 'ip_forward=1' "$STATE/calls"; then
+        pass "peer route check warns: $1"
+    else fail "peer route check ($1): $(cat "$WORK/out")"; fi
+}
+edit_routes() { sed "$1" "$STATE/routeget" >"$WORK/r.tmp" && mv "$WORK/r.tmp" "$STATE/routeget"; }
+edit_routes '/5e:2::/d'
+route_warns "missing route" 'no route to the peer steering prefix 2001:db8:5e:2::/96'
+good_routes
+edit_routes 's/dev eth1/dev eth0/'
+route_warns "non-cluster interface" 'leaves by eth0, not a cluster interface'
+good_routes
+edit_routes 's/mtu lock 1500/mtu lock 1400/'
+route_warns "locked route MTU" 'MTU 1400 towards the peer steering prefix 2001:db8:5e:3::/96 (bond0.20) is below translation.ipv6_mtu 1500'
+good_routes
+edit_routes 's/mtu lock 1500/mtu 1499/'
+route_warns "route MTU" 'MTU 1499 towards'
+good_routes
+# The test bed's values: route MTU equal to ipv6_mtu, no warning.
+edit_routes 's/$/ mtu lock 1500/;s/\(mtu lock 1500\).*/\1/'
+if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ ! -s "$WORK/out" ]; then pass "peer route check: locked route MTU equal to ipv6_mtu"; else fail "locked route MTU equal to ipv6_mtu: $(cat "$WORK/out")"; fi
+good_routes
+echo 1450 >"$WORK/sys/eth1/mtu"
+route_warns "interface MTU" 'MTU 1450 towards the peer steering prefix 2001:db8:5e:2::/96 (eth1)'
+rm "$WORK/sys/eth1/mtu"
+route_warns "unreadable MTU" 'cannot read the MTU'
+echo 1500 >"$WORK/sys/eth1/mtu"
+
+# VM-1: under the unit's UMask=0027 platd's account must still reach the
+# snapshot, in a directory made now and in one left by an earlier release.
+nftd=$WORK/etc/nftables.d
+mode_of() { python3 -Ic 'import os, stat, sys; print(stat.filemode(os.stat(sys.argv[1]).st_mode))' "$1"; }
+umask_setup() { (umask 0027 && steer_setup "$@"); }
+# reach <description> <mode before, - for no directory> <mode after> <hairpin> <own prefix>
+reach() {
+    rm -rf "$nftd"
+    if [ "$2" != - ]; then mkdir "$nftd" && /bin/chmod "$2" "$nftd"; fi
+    if umask_setup "$4" "eth1 bond0.20" "$5" "$PEERS" && [ "$(mode_of "$nftd")" = "$3" ] && [ ! -s "$WORK/out" ] &&
+        [ "$(mode_of "$RULES.expected")" = -rw-r--r-- ]; then
+        pass "snapshot directory: $1: $3"
+    else fail "snapshot directory: $1: $(mode_of "$nftd"), want $3; $(cat "$WORK/out")"; fi
+}
+reach "new, steering" - drwxr-x--x 0 "$OWN"
+reach "new, cross-node hairpin" - drwxr-x--x 1 ""
+reach "0750 from an earlier release" 0750 drwxr-x--x 0 "$OWN"
+reach "0700" 0700 drwx-----x 0 "$OWN"
+reach "already readable" 0755 drwxr-xr-x 0 "$OWN"
+if grep -q "^chmod .*$nftd\$" "$STATE/calls"; then fail "mode of a reachable directory touched"; else pass "mode of a reachable directory not touched"; fi
+: >"$STATE/svc.reads"
+reach "0750 readable through a group or ACL" 0750 drwxr-x--- 0 "$OWN"
+rm "$STATE/svc.reads"
+reach "platd does not read the snapshot" 0750 drwxr-x--- 0 ""
+: >"$STATE/svc.never"
+if steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && grep -q "warning: $ME cannot read $RULES.expected; platd will refuse to start" "$WORK/out"; then
+    pass "snapshot still unreadable: a clear warning"
+else fail "unreadable snapshot: $(cat "$WORK/out")"; fi
+# SEC-008, NIST-008: o+x that does not help is taken back.
+for m in 0750:drwxr-x--- 0700:drwx------ 0751:drwxr-x--x; do
+    rm -rf "$nftd"
+    mkdir "$nftd" && /bin/chmod "${m%:*}" "$nftd"
+    if umask_setup 0 "eth1 bond0.20" "$OWN" "$PEERS" && [ "$(mode_of "$nftd")" = "${m#*:}" ] && grep -q "cannot read $RULES.expected" "$WORK/out"; then
+        pass "snapshot still unreadable: directory mode ${m%:*} kept"
+    else fail "snapshot still unreadable: $(mode_of "$nftd"), want ${m#*:}; $(cat "$WORK/out")"; fi
+done
+rm "$STATE/svc.never"
+
+# RFC-005: other tables that drop conntrack-invalid packets, in mode forward.
+sbase_plain=$sbase
+fwd_setup() {
+    sbase="$(echo "$sbase_plain" | grep -v '^PLAT_STEER_FORWARD=')
+PLAT_STEER_FORWARD=$1"
+    steer_setup 0 "eth1 bond0.20" "$OWN" "$PEERS"
+    rc=$?
+    sbase=$sbase_plain
+    return $rc
+}
+# invalid_rule <0|1 warnings> <description> <hook> <rule> [text of the warning]
+invalid_rule() {
+    printf 'table inet firewalld {\n\tchain filter_X {\n\t\ttype filter hook %s priority filter + 10; policy accept;\n\t\t%s\n\t}\n}\n' "$3" "$4" >"$STATE/foreign.nft"
+    if fwd_setup 1 && [ "$(grep -c "chain 'inet firewalld filter_X' drop packets ${5:-that conntrack calls invalid}" "$WORK/out")" = "$1" ] &&
+        [ "$(grep -c warning: "$WORK/out")" = "$1" ] && grep -q 'ip_forward=1' "$STATE/calls"; then
+        pass "conntrack-invalid check: $2: $1 warning(s)"
+    else fail "conntrack-invalid check: $2, want $1: $(cat "$WORK/out")"; fi
+}
+invalid_rule 1 "firewalld rule" forward 'ct state invalid drop'
+invalid_rule 1 "set, counter, reject" prerouting 'ct state { invalid, untracked } counter packets 1 bytes 2 reject with icmpx admin-prohibited'
+invalid_rule 1 "verdict map" forward 'ct state vmap { established : accept, related : accept, invalid : drop }'
+invalid_rule 0 "verdict map that accepts them" forward 'ct state vmap { established : accept, invalid : accept, new : drop }'
+invalid_rule 0 "logged only" forward 'ct state invalid log prefix "STATE_INVALID_DROP: "'
+invalid_rule 0 "input chain" input 'ct state invalid drop'
+invalid_rule 0 "other states" forward 'ct state { established, related } accept'
+# SEC-007: lists without braces, negation, and iptables-nft rules.
+invalid_rule 1 "list, invalid last" forward 'ct state new,invalid drop'
+invalid_rule 1 "list, invalid first" forward 'iifname "eth0" ct state invalid,new counter packets 3 bytes 180 drop'
+invalid_rule 1 "set, invalid last" forward 'ct state { new, invalid } drop'
+invalid_rule 1 "verdict map with a list" forward 'ct state vmap { established,related : accept, invalid,new : drop }'
+invalid_rule 1 "everything but established" forward 'ct state != { established, related } drop'
+invalid_rule 1 "everything but established, list" forward 'ct state ! established,related drop'
+invalid_rule 0 "everything but invalid" forward 'ct state != invalid drop'
+invalid_rule 0 "other states dropped" forward 'ct state new,untracked drop'
+invalid_rule 0 "words in a log prefix and a comment" forward 'ct state invalid log prefix "we drop this" accept comment "ct state invalid drop"'
+unclear="by an iptables conntrack match whose states nft does not show"
+invalid_rule 1 "xt conntrack, drop" forward 'xt match "conntrack" counter packets 0 bytes 0 drop' "$unclear"
+invalid_rule 1 "xt state, REJECT target" forward 'xt match "state" counter packets 0 bytes 0 xt target "REJECT"' "$unclear"
+invalid_rule 0 "xt conntrack, accept" forward 'xt match "conntrack" counter packets 0 bytes 0 accept'
+invalid_rule 0 "another xt match, drop" forward 'xt match "addrtype" counter packets 0 bytes 0 drop'
+invalid_rule 0 "xt conntrack in an input chain" input 'xt match "conntrack" counter packets 0 bytes 0 drop'
+printf 'table ip filter {\n\tchain FORWARD {\n\t\tct state invalid counter packets 0 bytes 0 drop\n\t}\n}\n' >"$STATE/foreign.nft"
+if fwd_setup 1 && grep -q "'ip filter FORWARD'" "$WORK/out"; then pass "conntrack-invalid check: chain without a hook"; else fail "conntrack-invalid check: chain without a hook: $(cat "$WORK/out")"; fi
+if fwd_setup 0 && [ ! -s "$WORK/out" ]; then pass "conntrack-invalid check: only in mode forward"; else fail "conntrack-invalid check in another mode: $(cat "$WORK/out")"; fi
+rm "$STATE/foreign.nft"
+if fwd_setup yes; then fail "malformed PLAT_STEER_FORWARD accepted"; else pass "malformed PLAT_STEER_FORWARD rejected"; fi
+
+# Malformed input never reaches ip(8) or nft(8).
+steer_rejects() {
+    if steer_setup "$@"; then fail "steering input accepted: $*"; elif grep -q '^nft -f\|^ip .*route' "$STATE/calls"; then fail "steering input reached the host: $*"; else pass "steering input rejected: $*"; fi
+}
+steer_rejects 0 "eth1" "2001:db8:5e:1::/64" "$PEERS"
+steer_rejects 0 "eth1" "$OWN;reboot" "$PEERS"
+steer_rejects 0 "eth1" "$OWN $OWN" "$PEERS"
+steer_rejects 0 "eth1" "$OWN" "2001:db8:5e:2::/96 }"
+steer_rejects 0 "eth1" "$OWN" "2001:db8:5e:2::/95"
+steer_rejects 0 "eth1;reboot" "$OWN" "$PEERS"
+steer_rejects 0 "eth1 plat0" "$OWN" "$PEERS"
+steer_rejects 0 "eth1" "" ""
+
+# Real check-config output: a steering prefix with HA off has no effect and
+# must not stop the setup.
+sed -e 's/^node_count = 1$/node_count = 1\
+[[cluster.members]]\
+id = 0\
+name = "plat-01"\
+peer_addr = "198.51.100.11:7946"\
+identity = "dns:plat-01.cluster.example"\
+steer_prefix = "2001:db8:5e:1::\/96"/' -e 's/^# cluster_interfaces = .*/cluster_interfaces = ["eth1"]/' "$CONFIG" >"$WORK/steer-off.toml"
+if run_setup "$REAL_PLATD" "$WORK/steer-off.toml" >"$WORK/out" 2>&1 && [ -z "$(steer_rules)" ]; then
+    pass "real check-config output: steering prefix with HA off changes nothing"
+else fail "steering prefix with HA off: $(cat "$WORK/out")"; fi
 
 # --- 3b. test hooks are ignored outside test mode ----------------------------
 # Only where the real path is absent, so the run stops before touching the
@@ -922,6 +1187,209 @@ printf 'PLAT_BGP_ASN=1\nPLAT_NAT64_PREFIX=64:ff9b:1::/96\nPLAT_V6_MODE=both\n' >
 if PATH="$BIN:$PATH" PLAT_V6_ANNOUNCE_CONF="$WORK/v6bad.conf" sh "$V6" on 2>/dev/null; then
     fail "plat-v6-announce accepted a bad PLAT_V6_MODE"
 else pass "plat-v6-announce refuses a bad PLAT_V6_MODE"; fi
+
+# --- 6. helpers of the VM cluster cases (deploy/tests/cluster), without VMs -----
+BED=$ROOT/deploy/tests/cluster
+cat >"$BIN/limactl" <<'STUB'
+#!/bin/sh
+# `limactl shell --workdir / VM sudo sh -c CMD`: records CMD and runs it with
+# /tmp moved to $STATE/vmtmp when that exists.
+[ "$1" = shell ] || exit 0
+for cmd; do :; done
+printf '%s\n' "$cmd" >>"$STATE/vmcalls"
+[ -d "$STATE/vmtmp" ] || exit 0
+exec sh -c "$(printf '%s\n' "$cmd" | sed "s#/tmp/#$STATE/vmtmp/#g")"
+STUB
+/bin/chmod 0755 "$BIN/limactl"
+# bed <commands>: run with lib.sh sourced, in forward mode.
+bed() {
+    PATH="$BIN:$PATH" STATE=$STATE PLAT_CLUSTER_OUT=$WORK/bed PLAT_STEERING=forward CASE=host \
+        sh -c ". \"\$0\"; ROOT=$ROOT; OUT=$WORK/bedout; $1" "$BED/lib.sh" 2>&1
+}
+mkdir -p "$WORK/bedout"
+
+# RFC-001: the verdict on the uploads. Subscriber 2 is at the wrong node.
+printf '1 A A ok\n2 A B lost\n' >"$WORK/bedout/predicted.txt"
+N64=64:ff9b:1::cb00:710a
+up_json() {
+    printf '{"1":{"tcp":{"sent":9,"got":9,"ms":1,"mss_start":1428,"mss_end":1378},"udp_1500":2,"too_big":{"1450 %s":2},"probe":{"answered":3,"too_big":{}}},"2":{"tcp":{"sent":9,"got":9,"ms":1,"mss_start":1428,"mss_end":1328},"udp_1500":2,"too_big":{"1400 %s":1},"probe":{"answered":0,"too_big":{"1400 %s":3}}}}\n' $N64 $N64 $N64
+}
+# up_case <description> <sed edit of the good result> <the only failure, empty: none>
+up_case() {
+    up_json | sed "$2" >"$WORK/bedout/uploads.json"
+    out=$(bed "check_uploads 2")
+    bad_lines=$(echo "$out" | grep '^FAIL' || true)
+    if [ -z "$3" ] && [ -z "$bad_lines" ] && [ "$(echo "$out" | grep -c '^ok')" = 4 ]; then
+        pass "upload verdict: $1"
+    elif [ -n "$3" ] && [ "$(echo "$bad_lines" | wc -l | tr -d ' ')" = 1 ] && echo "$bad_lines" | grep -Fq "$3"; then
+        pass "upload verdict: $1: refused"
+    else
+        fail "upload verdict: $1: $out"
+    fi
+}
+up_case "good run" '' ''
+up_case "stalled TCP upload" 's/"got":9,"ms":1,"mss_start":1428,"mss_end":1328/"got":0,"ms":1/' 'TCP uploads incomplete for subscriber(s) 2'
+up_case "lost UDP" 's/"udp_1500":2,"too_big":{"1450/"udp_1500":0,"too_big":{"1450/' '1500-byte UDP lost for subscriber(s) 1'
+up_case "Packet Too Big that quotes the steering address" "s/{\"1400 $N64\":1}/{\"1400 2001:db8:5e:2::cb00:710a\":1}/" 'quotes 2001:db8:5e:2::cb00:710a instead of'
+up_case "no Packet Too Big from platd" "s/{\"1400 $N64\":3}/{\"1450 $N64\":3}/" 'no Packet Too Big with MTU 1400 for misplaced subscriber(s) 2'
+up_case "missing subscriber" 's/"2":{"tcp"/"1":{"tcp"/' 'no result for all 2 subscribers'
+up_case "empty result" 'd' 'no result for all 2 subscribers'
+if bed 'gen_config 0 192.168.205.11 "0 1"' | grep -qx 'ipv6_mtu = 1400'; then pass "test bed: platd's steering limit is below the overlay MTU"; else fail "test bed: ipv6_mtu in forward mode"; fi
+
+# RFC-011: the routes to the peers refuse what platd must not steer.
+bed 'install_steering vm 1 "0 1 2"' >/dev/null || fail "install_steering"
+if [ "$(grep -c '^ip -6 route replace .* dev plha0 mtu lock 1400$' "$WORK/bedout/steer-routes-vm.sh")" = 2 ] &&
+    [ "$(grep -c 'route replace' "$WORK/bedout/steer-routes-vm.sh")" = 2 ]; then
+    pass "test bed: MTU 1400 on the routes to the peers' steering prefixes"
+else fail "test bed: steering routes: $(cat "$WORK/bedout/steer-routes-vm.sh")"; fi
+
+# The generator itself: upload to its server over loopback, and the parser.
+cat >"$WORK/upload.py" <<'PYTEST'
+import argparse, importlib.util, json, socket, struct, sys, threading, time
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("flows", sys.argv[1])
+f = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(f)
+msg = b"\x02\0\0\0" + struct.pack("!I", 1400) + b"\x60" + bytes(23) + socket.inet_pton(socket.AF_INET6, "64:ff9b:1::cb00:710a") + b"rest"
+assert f.quoted(msg) == (1400, "64:ff9b:1::cb00:710a"), f.quoted(msg)
+assert f.quoted(msg[:47]) is None and f.quoted(b"\x03" + msg[1:]) is None and f.quoted(b"") is None
+
+
+class Raw:
+    q = [msg, b"short", msg]
+
+    def recv(self, n):
+        if not self.q:
+            raise BlockingIOError
+        return self.q.pop(0)
+
+
+seen = {}
+f.drain(Raw(), seen)
+assert seen == {"1400 64:ff9b:1::cb00:710a": 2}, seen
+a = argparse.Namespace(bind="127.0.0.1", target="::ffff:127.0.0.1", idle_secs=20, sources=2, upload_bytes=300000,
+                       upload_secs=5, probe_size=1450, out=sys.argv[2])
+while True:  # four free ports in a row
+    a.port = 20000 + int(time.time() * 1000) % 20000
+    held = []
+    try:
+        for i in range(4):
+            held.append(socket.create_server(("127.0.0.1", a.port + i)))
+    except OSError:
+        time.sleep(0.01)
+        continue
+    finally:
+        for h in held:
+            h.close()
+    break
+threading.Thread(target=f.server, args=(a,), daemon=True).start()
+time.sleep(0.5)
+f.src = lambda i, n: "::ffff:127.0.0.1"
+f.icmp_socket = lambda: None  # needs root
+f.probe_size = lambda *x: {"answered": 0, "too_big": {}}  # Linux socket option
+f.upload(a)
+r = json.load(open(a.out))
+assert sorted(r) == ["1", "2"], r
+for x in r.values():
+    assert x["tcp"]["got"] == 300000 and x["udp_1500"] >= 1, x
+b = argparse.Namespace(**vars(a))
+b.port += 100  # nobody listens
+f.upload(b)
+for x in json.load(open(b.out)).values():
+    assert x["tcp"]["got"] == 0 and x["udp_1500"] == 0, x
+PYTEST
+if out=$(python3 -I "$WORK/upload.py" "$BED/flows.py" "$WORK/up.json" 2>&1); then pass "flows.py upload: TCP and UDP results, Packet Too Big parser"; else fail "flows.py upload: $out"; fi
+
+# A flow whose server falls silent is lost, although its client sees no error.
+cat >"$WORK/silent.py" <<'PYTEST'
+import argparse, importlib.util, json, socket, sys, threading
+sys.dont_write_bytecode = True
+spec = importlib.util.spec_from_file_location("flows", sys.argv[1])
+f = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(f)
+for silent, kind, seen, alive in [(0.1, "echo", True, True), (2.9, "echo", True, True), (3.1, "echo", True, False),
+                                  (3.1, "udp_push", True, False), (0.1, "push", False, False)]:
+    x = {"last": 10.0, "gap": 0.0, "alive": True, "kind": kind, "seen": seen}
+    f.ended(x, 10.0 + silent)
+    assert x["alive"] == alive and abs(x["gap"] - (silent if alive else 0.0)) < 1e-6, x
+
+ls = socket.create_server(("127.0.0.1", 0))
+
+
+def echo(c, probes):  # answers <probes> times, then keeps the connection
+    while True:
+        d = c.recv(4096)
+        if not d:
+            return
+        if probes > 0:
+            c.sendall(d)
+        probes -= 1
+
+
+def serve():
+    for i in range(3):
+        c, _ = ls.accept()
+        threading.Thread(target=echo, args=(c, 5 if i == 0 else 1 << 30), daemon=True).start()
+
+
+threading.Thread(target=serve, daemon=True).start()
+f.src = lambda i, n: "::ffff:127.0.0.1"
+f.client(argparse.Namespace(target="::ffff:127.0.0.1", port=ls.getsockname()[1], flows=3, push_flows=0, idle_flows=0,
+                            udp_push_flows=0, sources=1, idle_secs=20, udp_warm_secs=3, duration=4.5, dns_qps=0,
+                            udp_pps=0, cps=0, out=sys.argv[2]))
+r = json.load(open(sys.argv[2]))
+assert (r["tcp_flows"], r["tcp_survived"], r["tcp_by_subscriber"]) == (3, 2, {"1": [2, 3]}), r
+assert r["tcp_max_gap_ms"] < 3000 and len(r["lost"]) == 1, r
+assert r["lost"][0]["kind"] == "echo" and r["lost"][0]["silent_ms"] > 3000 and r["lost"][0]["port"] > 0, r
+PYTEST
+if out=$(python3 -I "$WORK/silent.py" "$BED/flows.py" "$WORK/silent.json" 2>&1); then pass "flows.py client: a flow silent at the end is lost"; else fail "flows.py client: $out"; fi
+out=$(bed "vm() { sh -c \"\$(printf '%s' \"\$2\" | sed 's#/run/plat-flows.json#$WORK/silent.json#')\"; }; check_flows 100 -")
+if printf '%s\n' "$out" | grep -q 'lost: echo flow of subscriber 1, client port [0-9]*, silent' &&
+    printf '%s\n' "$out" | grep -q '^FAIL.*TCP survival 2/3'; then
+    pass "test bed: check_flows fails on a silent flow and names it"
+else fail "test bed: check_flows on a silent flow: $out"; fi
+if printf '%s\n' "$out" | grep -q 'max flow gap [0-9]* ms, also at the end of the run (no limit)' &&
+    ! printf '%s\n' "$out" | grep -q 'never connected'; then
+    pass "test bed: the gap is printed without a limit"
+else fail "test bed: gap without a limit: $out"; fi
+jq '.tcp_requested = 5 | .push_requested = 2' "$WORK/silent.json" >"$WORK/unconn.json"
+out=$(bed "vm() { sh -c \"\$(printf '%s' \"\$2\" | sed 's#/run/plat-flows.json#$WORK/unconn.json#')\"; }; check_flows 50 -; check_pushed 95")
+if printf '%s\n' "$out" | grep -q '2 of 5 tcp flows never connected' &&
+    printf '%s\n' "$out" | grep -q '2 of 2 push flows never connected' &&
+    printf '%s\n' "$out" | grep -q '^ok.*TCP survival 2/3'; then
+    pass "test bed: flows that never connected are named"
+else fail "test bed: flows that never connected: $out"; fi
+
+# SEC-006: the peer key does not stay in /tmp, also when installing it fails.
+mkdir -p "$STATE/vmtmp"
+cat >"$BIN/install" <<'STUB'
+#!/bin/sh
+[ ! -f "$STATE/install.fail" ]
+STUB
+/bin/chmod 0755 "$BIN/install"
+for how in works fails; do
+    : >"$STATE/vmtmp/cluster.key"
+    rm -f "$STATE/install.fail"
+    [ "$how" = works ] || : >"$STATE/install.fail"
+    if bed "install_peer_cert vm" >/dev/null; then got=works; else got=fails; fi
+    if [ "$got" = "$how" ] && [ ! -e "$STATE/vmtmp/cluster.key" ]; then
+        pass "peer key removed when the installation $how"
+    else fail "peer key: installation $how, reported $got, left: $(ls "$STATE/vmtmp")"; fi
+done
+rm -rf "$STATE/vmtmp" "$BIN/install" "$STATE/install.fail"
+# The third member uses that; setup.sh installs more and has its own trap.
+if grep -q '^    install_peer_cert ' "$BED/three.sh" &&
+    awk '/^trap .rm -f \/tmp\/cluster.key. EXIT/ { t = NR } /^getent passwd plat/ { ok = t } END { exit !ok }' "$BED/setup.sh"; then
+    pass "setup.sh and three.sh remove the peer key on every way out"
+else fail "a peer key can stay in /tmp"; fi
+
+# A unit at its start limit refuses a restart: reset first.
+: >"$STATE/vmcalls"
+: >"$WORK/frr.conf"
+bed "install_frr vm $WORK/frr.conf" >/dev/null || fail "install_frr"
+if grep -q 'reset-failed frr.*; systemctl restart frr' "$STATE/vmcalls" && grep -q 'reset-failed platd.*; systemctl restart platd' "$BED/setup.sh"; then
+    pass "setup.sh resets the start limit of platd and frr"
+else fail "setup.sh restarts platd or frr without reset-failed"; fi
 
 [ "$fails" -eq 0 ] || { echo "$fails deploy test(s) failed" >&2; exit 1; }
 echo "all deploy script tests passed"

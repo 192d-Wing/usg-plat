@@ -13,6 +13,9 @@
 # (`plat_drops_total{reason="missteered"}`) and no block is allocated there;
 # the same holds after the non-home node restarts with an empty directory
 # (B-9: homes are re-announced on link up / acquisition).
+#
+# PLAT_STEERING=forward: every steered ping must be answered instead, forwarded
+# by the non-home node and received by the home; still no block on the former.
 set -eu
 CASE=f13-missteer
 # shellcheck source=deploy/tests/cluster/lib.sh
@@ -90,8 +93,35 @@ steer_check() {
     vm "$E" "ip -6 rule del pref 207 2>/dev/null; true"
 }
 
+# The same in forward mode: the packets reach the home through $other.
+steer_check_forward() {
+    f0=$(metric "$other" plat_cluster_steer_forwarded_total)
+    r0=$(metric "$home" plat_cluster_steer_received_total)
+    d0=$(metric "$other" 'plat_drops_total{reason="missteered"}')
+    mark=$(audit_mark "$other")
+    vm "$E" "ip -6 route replace 64:ff9b:1::/96 via $other6 table 207 && { ip -6 rule del pref 207 2>/dev/null; true; } &&
+        ip -6 rule add pref 207 from $SUB::/64 lookup 207"
+    vm "$E" "ip netns exec cli ping -6 -q -c 10 -i 0.2 -W 1 -I $SUB::10 $SERVER6" >"$OUT/ping.txt" 2>&1 || true
+    f1=$(metric "$other" plat_cluster_steer_forwarded_total)
+    r1=$(metric "$home" plat_cluster_steer_received_total)
+    d1=$(metric "$other" 'plat_drops_total{reason="missteered"}')
+    got=$(sed -n 's/.* \([0-9]*\) received.*/\1/p' "$OUT/ping.txt")
+    if [ "${got:-0}" -eq 10 ]; then pass "$1: 10 of 10 pings answered"; else fail "$1: ${got:-0} of 10 pings answered"; fi
+    if [ $((f1 - f0)) -ge 10 ]; then pass "$1: $((f1 - f0)) packets forwarded by $other"; else fail "$1: only $((f1 - f0)) packets forwarded by $other"; fi
+    if [ $((r1 - r0)) -ge 10 ]; then pass "$1: $((r1 - r0)) packets received by $home"; else fail "$1: only $((r1 - r0)) packets received by $home"; fi
+    if [ "$d1" -eq "$d0" ]; then pass "$1: no missteered drops"; else fail "$1: $((d1 - d0)) missteered drops on $other"; fi
+    info "$1: steer_loop drops on $home in total: $(metric "$home" 'plat_drops_total{reason="steer_loop"}')"
+    if vm "$other" "$AUDIT_CAT | tail -n +$((mark + 1))" | grep -F '"event.action":"nat_port_block_allocate"' | grep -qF "\"$SUB::/64\""; then
+        fail "$1: block allocated for $SUB::/64 on $other"
+    else
+        pass "$1: no block for $SUB::/64 on $other"
+    fi
+    vm "$E" "ip -6 rule del pref 207 2>/dev/null; true"
+}
+steered() { if [ "$STEERING" = forward ]; then steer_check_forward "$1"; else steer_check "$1"; fi; }
+
 if find_home; then
-    steer_check "steady state"
+    steered "steady state"
     # B-9: the non-home node restarts with an empty directory and must
     # relearn the home from its peer's re-announcement.
     info "restarting platd on $other (B-9)"
@@ -99,7 +129,7 @@ if find_home; then
     wait_until $(((FAILBACK_SECS + 90) * 1000)) both_serving >/dev/null || fail "not both serving after restart"
     sleep 5
     # Failback may have handed the subscriber's slice to the restarted node.
-    if find_home; then steer_check "after restart"; fi
+    if find_home; then steered "after restart"; fi
 fi
 cleanup_sub
 attrib

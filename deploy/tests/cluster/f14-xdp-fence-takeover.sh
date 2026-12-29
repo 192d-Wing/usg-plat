@@ -11,6 +11,10 @@
 #      slice can match), A acquires them under a new generation, and the
 #      edge sees no packet of those slices from B after the release.
 # Pass: as above, plus zero attribution overlap (attrib-check.sh).
+# PLAT_STEERING=forward: the same with steering prefixes; reports the steering
+# counters. Its subscribers are first seen with both nodes up, so few or none
+# need forwarding: PLAT_XDP=1 PLAT_STEERING=forward steer-check.sh during is the
+# case that forwards with the fast path on.
 set -eu
 CASE=f14-xdp-fence-takeover
 PLAT_XDP=1
@@ -104,6 +108,7 @@ ensure_cluster
 for v in "$A" "$B"; do
     [ "$(metric "$v" plat_xdp_enabled)" -eq 1 ] || { fail "$v: fast path not enabled (run xdp-setup.sh)"; finish; }
 done
+[ "$STEERING" != forward ] || steer_snap start
 a_slices=$(active_slices "$A")
 info "baseline: A $a_slices, B $(active_slices "$B") active slices"
 capture_start
@@ -208,5 +213,6 @@ d = json.load(open(sys.argv[1]))["flows"]
 print(" ".join("%s:%d %d/%d %d" % (f["src"].split(":")[3], f["port"], f["sent"], f["recv"], f["gap_ms"]) for f in d))
 ' "$OUT/udp.json" 2>/dev/null)"
 attrib
+[ "$STEERING" != forward ] || check_steered start 0 0
 restore
 finish

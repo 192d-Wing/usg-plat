@@ -11,6 +11,9 @@
 #     target/aarch64-unknown-linux-gnu/release/platd)
 #
 # Usage: deploy/tests/cluster/setup.sh
+#   PLAT_STEERING=forward: steering mode forward (steer_prefix per member,
+#   cluster_interfaces, routes to the peers' prefixes; lib.sh). Default drop.
+#   Every case switches the nodes to its own PLAT_STEERING when it starts.
 #
 # Creates on every VM a VXLAN overlay `plha0` (VNI 205) over user-v2 with
 # static addresses (lib.sh), persistent through a reboot (plat-overlay.service,
@@ -166,6 +169,7 @@ install_common() {
     limactl copy "$OUT/pki/$2.crt" "$1:/tmp/cluster.crt"
     limactl copy "$OUT/pki/$2.key" "$1:/tmp/cluster.key"
     vm "$1" "set -e
+trap 'rm -f /tmp/cluster.key' EXIT
 getent passwd plat >/dev/null || useradd --system --user-group --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin plat
 getent group plat-log >/dev/null || groupadd --system plat-log
 install -m 0755 /tmp/platd /usr/bin/platd
@@ -181,45 +185,13 @@ install -m 0644 /tmp/cluster.crt /etc/plat/tls/cluster.crt
 install -m 0640 -o root -g plat /tmp/cluster.key /etc/plat/tls/cluster.key
 usermod -aG frrvty plat
 mkdir -p /opt/plat-test
-rm -f /tmp/platd /tmp/cluster.key"
+rm -f /tmp/platd"
 }
 install_common "$A" plat-1
 install_common "$B" plat-2
 install_common "$E" witness
 
 # --- FRR ------------------------------------------------------------------------
-node_frr() {
-    cat <<EOF
-frr defaults traditional
-hostname $1
-!
-bfd
- profile fast
-  receive-interval 300
-  transmit-interval 300
-  detect-multiplier 3
- exit
-exit
-!
-router bgp 64513
- bgp router-id $2
- no bgp ebgp-requires-policy
- no bgp default ipv4-unicast
- no bgp network import-check
- timers bgp 1 3
- neighbor $E_IP remote-as 64512
- neighbor $E_IP bfd profile fast
- neighbor $E6 remote-as 64512
- neighbor $E6 bfd profile fast
- address-family ipv4 unicast
-  neighbor $E_IP activate
- exit-address-family
- address-family ipv6 unicast
-  neighbor $E6 activate
- exit-address-family
-exit
-EOF
-}
 edge_frr() {
     cat <<EOF
 frr defaults traditional
@@ -258,10 +230,6 @@ router bgp 64512
  exit-address-family
 exit
 EOF
-}
-install_frr() {
-    limactl copy "$2" "$1:/tmp/frr.conf"
-    vm "$1" "install -m 0640 -o frr -g frr /tmp/frr.conf /etc/frr/frr.conf && systemctl restart frr"
 }
 # The NAT64 prefix is announced only while platd runs (ExecStopPost also
 # runs after a crash/SIGKILL), and again after an FRR restart (D-1). Uses
@@ -361,9 +329,11 @@ systemctl restart plat-witness plat-flows-server plat-siem"
 
 # --- node configs and platd --------------------------------------------------------
 restore_configs
+# reset-failed (here and in install_frr): after a failed run the units can be at
+# their start limit, and systemd then refuses the restart.
 for v in "$A" "$B"; do
     vm "$v" "platd check-config --config /etc/plat/platd.toml >/dev/null" || { echo "setup: check-config failed on $v" >&2; exit 1; }
-    vm "$v" "systemctl daemon-reload && systemctl enable platd && systemctl restart platd"
+    vm "$v" "systemctl daemon-reload && systemctl enable platd && { systemctl reset-failed platd 2>/dev/null; systemctl restart platd; }"
 done
 ensure_cluster
 info "test bed ready: A=$(active_slices "$A") B=$(active_slices "$B") active slices"
